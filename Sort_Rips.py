@@ -785,6 +785,34 @@ def rename_and_move(
     return new_name
 
 
+def _holds_video(folder: Path) -> bool:
+    """True if any file under ``folder`` has a video extension."""
+    exts = set(DEFAULT_EXTENSIONS)
+    return any(p.is_file() and p.suffix.lower() in exts for p in folder.rglob("*"))
+
+
+def _merge_into_processed(folder: Path, target: Path, dry_run: bool) -> None:
+    """Move ``folder``'s entries into an existing Processed ``target`` that holds
+    no video (only leftovers such as sort_hints.json). Entries whose name already
+    exists in ``target`` stay where they are, so nothing is overwritten."""
+    print(f"  Processed merge: {folder} -> {target} (existing folder holds no video)")
+    if dry_run:
+        return
+    for child in sorted(folder.iterdir()):
+        dst = target / child.name
+        if dst.exists():
+            print(f"  SKIP merge: {child.name} already exists in {target}")
+            continue
+        try:
+            shutil.move(str(child), str(dst))
+        except Exception as exc:
+            print(f"  ERROR: Could not move '{child}' into '{target}': {exc}")
+    try:
+        folder.rmdir()
+    except OSError:
+        pass  # something was left behind (conflict or error above); keep it
+
+
 def move_folder_to_processed(folder: Path, processed_root: Path, dry_run: bool) -> None:
     if not any(folder.iterdir()):
         print(f"  Delete empty folder: {folder}")
@@ -799,7 +827,13 @@ def move_folder_to_processed(folder: Path, processed_root: Path, dry_run: bool) 
     if folder.resolve() == target.resolve():
         return
     if target.exists():
-        print(f"SKIP: Processed destination already exists: {target}")
+        if _holds_video(target):
+            # An earlier rip of this disc is still waiting for Sort_TV.
+            print(f"SKIP: Processed destination already exists: {target}")
+            return
+        # Sort_TV moves every episode out but leaves sort_hints.json behind, so
+        # a re-rip of the same disc would otherwise be skipped forever.
+        _merge_into_processed(folder, target, dry_run)
         return
 
     print(f"  Processed move: {folder} -> {target}")
