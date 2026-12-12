@@ -1506,10 +1506,11 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
     already in the library. Pure. Returns ("new" or "old", reason).
 
     In order: a copy whose length fits the TMDB runtime beats one that does
-    not (catches a misidentified or truncated file); a clearly higher
-    resolution wins (Blu-ray over DVD); a clearly different length goes to the
-    one closer to the TMDB runtime, or the longer one when TMDB has no runtime
-    (a short copy is usually truncated). Anything else keeps the library copy,
+    not (catches a misidentified or truncated file); a truncation-sized length
+    gap (over 5 min or 15%) goes to the copy closer to the TMDB runtime, or the
+    longer one when TMDB has no runtime; a clearly higher resolution wins
+    (Blu-ray over DVD); a smaller but clear length gap (over 2 min or 5%) is
+    decided by length as above. Anything else keeps the library copy,
     so a re-rip of an episode you already have causes no churn. File size is
     deliberately not used: a raw MPEG-2 rip is always bigger than the library's
     h264 re-encode of the same disc."""
@@ -1521,6 +1522,24 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
         return which, (f"only the {'new rip' if new_fit else 'library copy'} fits the "
                        f"{canon_runtime} min TMDB runtime (other is {loser.dur_m or 0:.1f} min)")
 
+    def _by_length(new_d: float, old_d: float) -> Tuple[str, str]:
+        if canon_runtime:
+            which = "new" if abs(new_d - canon_runtime) < abs(old_d - canon_runtime) else "old"
+            return which, (f"closer to the {canon_runtime} min TMDB runtime "
+                           f"(new {new_d:.1f} min, library {old_d:.1f} min)")
+        which = "new" if new_d > old_d else "old"
+        return which, (f"longer copy kept, shorter one likely truncated "
+                       f"(new {new_d:.1f} min, library {old_d:.1f} min)")
+
+    # A truncation-sized length gap decides before resolution: both copies can
+    # pass the broad fit check above (15 min tolerance), and a 29 min 1080p rip
+    # must not replace a complete 44 min 480p episode. Small gaps (PAL speed-up,
+    # a slightly different cut) fall through so a Blu-ray still wins on resolution.
+    if new.dur_m and old.dur_m:
+        diff = abs(new.dur_m - old.dur_m)
+        if diff > max(5.0, 0.15 * max(new.dur_m, old.dur_m)):
+            return _by_length(new.dur_m, old.dur_m)
+
     if new.height and old.height and abs(new.height - old.height) >= _HEIGHT_UPGRADE_PX:
         which = "new" if new.height > old.height else "old"
         return which, f"higher resolution ({max(new.height, old.height)}p vs {min(new.height, old.height)}p)"
@@ -1528,13 +1547,7 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
     if new.dur_m and old.dur_m:
         diff = abs(new.dur_m - old.dur_m)
         if diff > max(2.0, 0.05 * max(new.dur_m, old.dur_m)):
-            if canon_runtime:
-                which = "new" if abs(new.dur_m - canon_runtime) < abs(old.dur_m - canon_runtime) else "old"
-                return which, (f"closer to the {canon_runtime} min TMDB runtime "
-                               f"(new {new.dur_m:.1f} min, library {old.dur_m:.1f} min)")
-            which = "new" if new.dur_m > old.dur_m else "old"
-            return which, (f"longer copy kept, shorter one likely truncated "
-                           f"(new {new.dur_m:.1f} min, library {old.dur_m:.1f} min)")
+            return _by_length(new.dur_m, old.dur_m)
 
     return "old", "no clear quality difference; keeping the library copy"
 

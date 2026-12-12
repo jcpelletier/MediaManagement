@@ -49,6 +49,24 @@ def test_dvd_rip_does_not_replace_bluray():
     assert which == "old"
 
 
+def test_truncated_hd_rip_does_not_replace_complete_dvd_copy():
+    # PR #30 review: both are inside the 15 min fit tolerance, so resolution
+    # used to decide and the 29 min 1080p rip won.
+    which, reason = pick_better_copy(_c(29.0, 1080), _c(44.0, 480), 44)
+    assert which == "old" and "closer" in reason
+
+
+def test_truncated_hd_rip_without_tmdb_runtime_still_loses():
+    which, _ = pick_better_copy(_c(29.0, 1080), _c(44.0, 480), None)
+    assert which == "old"
+
+
+def test_bluray_with_small_runtime_difference_still_upgrades():
+    # PAL DVD runs ~4% fast: 42.2 min vs the Blu-ray's 44 min.
+    which, reason = pick_better_copy(_c(44.0, 1080), _c(42.2, 576), 44)
+    assert which == "new" and "resolution" in reason
+
+
 def test_pal_vs_ntsc_is_not_an_upgrade():
     which, _ = pick_better_copy(_c(44.0, 576), _c(44.0, 480), 44)
     assert which == "old"
