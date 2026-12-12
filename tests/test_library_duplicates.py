@@ -190,3 +190,87 @@ def test_rerip_keeps_better_copies_and_moves_the_rest_aside(library):
     decisions = {r["src"]: r["decision"] for r in s["results"]}
     assert decisions["d1_e2.mkv"] == "duplicate"
     assert decisions["d1_e3.mkv"] == "renamed"
+
+
+# --- two files claiming the same episode in one run -------------------------
+# Sort_Shows #227: a Play-All piece (B1_t04_seg02) and the disc's own title
+# (D1_t02) were both E07. The second claim forced a retry on a short audio clip,
+# which landed on a recap and relabeled D1_t02 as E10. Shared claims now go to
+# duplicate resolution, with no retry.
+
+class _MapLLM:
+    """Season-match answers from a filename -> episode map; counts calls per file."""
+    answers = {}
+    calls = {}
+
+    def __init__(self, *a, **k):
+        pass
+
+    def parse(self, *, system, user, schema, model=None, max_tokens=1024, **k):
+        import re
+        name = re.search(r"FILE: (.+\.mkv)", user).group(1)
+        _MapLLM.calls[name] = _MapLLM.calls.get(name, 0) + 1
+        n = _MapLLM.answers[name]
+        return schema(is_episode=True, episode_number=n, episode_title=f"Title {n}",
+                      summary="s", confidence=0.99 if "_seg" in name else 0.97, notes="")
+
+
+def _run(tmp_path, monkeypatch, folders, answers, durations):
+    """folders: {folder: [filenames]}; every file's content is its own name."""
+    processed = tmp_path / "Processed"
+    dest = tmp_path / "Media" / "Shows"
+    dest.mkdir(parents=True)
+    for folder, names in folders.items():
+        d = processed / folder
+        d.mkdir(parents=True)
+        (d / "sort_hints.json").write_text(json.dumps({"show": "Show", "season": 1}))
+        for n in names:
+            (d / n).write_text(n)
+    _MapLLM.answers, _MapLLM.calls = answers, {}
+    monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
+    monkeypatch.setattr(Sort_TV, "DeepSeekClient", _MapLLM)
+    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds",
+                        lambda p: durations.get(Path(p).name, 22.0) * 60)
+    monkeypatch.setattr(Sort_TV, "ffprobe_video_height", lambda p: 480)
+    monkeypatch.setattr(Sort_TV, "ffprobe_subtitle_streams", lambda p: [])
+    monkeypatch.setattr(Sort_TV, "extract_subtitle_full", lambda p: f"dialogue of {Path(p).name}")
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(processed), "--dest", str(dest), "--no-audio-fallback",
+                  "--tmdb-api-key", "test", "--quiet", "--summary-json", str(summary)])
+    season = dest / "Show" / "Season 01"
+    episodes = {p.name: p.read_text() for p in season.iterdir() if p.is_file()}
+    extras = sorted(p.read_text() for p in (season / "Extras").iterdir()) if (season / "Extras").is_dir() else []
+    aside_dir = tmp_path / "Media" / "Duplicates" / "Shows" / "Show" / "Season 01"
+    aside = sorted(p.read_text() for p in aside_dir.iterdir()) if aside_dir.is_dir() else []
+    return episodes, extras, aside
+
+
+def test_same_folder_shared_claim_keeps_disc_title_and_does_not_relabel(tmp_path, monkeypatch):
+    seg, title = "BSG B1_t04_seg02.mkv", "D1_t02.mkv"
+    episodes, extras, aside = _run(
+        tmp_path, monkeypatch, {"BSG_D1": [seg, title]}, {seg: 5, title: 5}, {})
+    # The disc's own title is E05 even though the piece sorted first and was more confident.
+    assert episodes == {"Show - S01E05 - Title 5.mkv": title}
+    assert extras == [seg]
+    assert aside == []
+    # One identification per file: no retry that could move either to another slot.
+    assert _MapLLM.calls == {seg: 1, title: 1}
+
+
+def test_cross_folder_shared_claim_goes_through_library_duplicate_check(tmp_path, monkeypatch):
+    a, b = "disc1_t01.mkv", "disc2_t01.mkv"
+    episodes, extras, aside = _run(
+        tmp_path, monkeypatch, {"SHOW_D1": [a], "SHOW_D2": [b]}, {a: 3, b: 3}, {})
+    assert episodes == {"Show - S01E03 - Title 3.mkv": a}
+    assert aside == [b] and extras == []
+
+
+def test_play_all_piece_loses_tie_to_disc_title():
+    from Sort_TV import dup_claim_rank
+    eps = [TmdbEpisode(7, "E7", 44, "")]
+    piece = {"mkv": Path("BSG B1_t04_seg02.mkv"), "dur_m": 44.0, "confidence": 0.99}
+    title = {"mkv": Path("D1_t02.mkv"), "dur_m": 44.0, "confidence": 0.97}
+    assert sorted([piece, title], key=lambda e: dup_claim_rank(e, 7, eps))[0] is title
+    # ...but a piece that fits still beats a title whose length does not.
+    short = {"mkv": Path("D1_t09.mkv"), "dur_m": 12.0, "confidence": 0.99}
+    assert sorted([short, piece], key=lambda e: dup_claim_rank(e, 7, eps))[0] is piece
