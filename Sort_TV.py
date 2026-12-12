@@ -1471,18 +1471,28 @@ def _runtime_disagrees(
     return delta > tolerance
 
 
+_SEGMENT_NAME_RE = re.compile(r"_seg\d{2}$", re.IGNORECASE)
+
+
+def is_play_all_segment(path: Path) -> bool:
+    """A piece cut from a Play-All title by Segment_Disc (<prefix>_segNN.mkv)."""
+    return bool(_SEGMENT_NAME_RE.search(path.stem))
+
+
 def dup_claim_rank(entry: Dict[str, Any], ep_num: int,
-                   tmdb_eps: List["TmdbEpisode"]) -> Tuple[bool, float, str]:
+                   tmdb_eps: List["TmdbEpisode"]) -> Tuple[bool, bool, float, str]:
     """Sort key for files that claim the same episode (lowest wins).
 
     A file whose duration fits the episode's TMDB runtime beats one that does
-    not, then higher confidence wins, then filename. Without the runtime rule a
-    17.9 min piece of a split Play-All title competed on confidence alone with
-    the real 48.5 min episode (Sort_Shows #220: 0.95 vs 0.97 for BSG E02) and
-    could have landed in the library as the episode."""
+    not; then the disc's own episode title beats a piece cut from a Play-All
+    title (its chapter-snapped boundaries can clip the start or end); then
+    higher confidence; then filename. Without the runtime rule a 17.9 min
+    Play-All piece competed on confidence alone with the real 48.5 min episode
+    (Sort_Shows #220: 0.95 vs 0.97 for BSG E02)."""
     canon = next((e for e in tmdb_eps if e.episode_number == ep_num), None)
     misfit = _runtime_disagrees(canon.runtime if canon else None, entry.get("dur_m"))
-    return (misfit, -float(entry.get("confidence", 0.0)), entry["mkv"].name)
+    return (misfit, is_play_all_segment(entry["mkv"]),
+            -float(entry.get("confidence", 0.0)), entry["mkv"].name)
 
 
 LIBRARY_VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi"}
@@ -2263,6 +2273,16 @@ def main(argv=None):
                               "src": entry["mkv"].name, "folder": entry["mkv"].parent.name})
         return True
 
+    def _note_shared_claim(claim_key: Tuple, mkv_path: Path, label: str) -> None:
+        """Record a Phase 1 claim. A second claim on the same episode is logged,
+        not refused: both files go on to duplicate resolution."""
+        holder = episode_claims.get(claim_key)
+        if holder is not None and holder != mkv_path:
+            print(f"[CLAIM] {label} also claimed by {holder.name}; "
+                  f"keeping both for duplicate resolution")
+            return
+        episode_claims[claim_key] = mkv_path
+
     def _flush_folder(folder_key: str) -> None:
         """Bug 152 rewrite: the reconciler used to impose a contiguous-run
         + offset-search + synopsis-shift model on the folder's Phase 1
@@ -2314,11 +2334,18 @@ def main(argv=None):
             winner = group[0]
             winners.append(winner)
             for loser in group[1:]:
+                where = "routing to Extras" if dest_root is not None else "left in place"
                 print(f"[DUP   ] {loser['mkv'].name} also claimed "
                       f"S{season:02d}E{ep_num:02d} (conf={float(loser.get('confidence', 0.0)):.2f}) "
                       f"— losing to {winner['mkv'].name} "
-                      f"(conf={float(winner.get('confidence', 0.0)):.2f}), routing to Extras")
-                extras_queue.append((loser["mkv"], show, season))
+                      f"(conf={float(winner.get('confidence', 0.0)):.2f}), {where}")
+                if dest_root is not None:
+                    extras_queue.append((loser["mkv"], show, season))
+                else:
+                    # In-place mode (no --dest) has no library to hold Extras.
+                    skipped_files.append({"file": loser["mkv"].name,
+                                          "reason": f"duplicate of {winner['mkv'].name} "
+                                                    f"for S{season:02d}E{ep_num:02d} (left in place)"})
                 claim = (show.lower(), season, ep_num)
                 # Only clear the claim if it was held by the loser; the
                 # winner will re-claim it below via _do_rename.
@@ -2801,15 +2828,16 @@ def main(argv=None):
             elif hints_skip_tmdb and verbose:
                 print(f"[HINT ] TMDB verify skipped (sort_hints.json skip_tmdb=true)")
 
-            # Duplicate detection: if another file this run already claimed this episode,
-            # return "conflict" so the caller can retry with audio evidence instead.
+            # Another file already claimed this episode. Usually that is the
+            # same content twice (a Play-All piece and the episode's own title,
+            # or MakeMKV duplicate playlists), not a misidentification, so both
+            # are queued and duplicate resolution picks one: _flush_folder for
+            # the same folder, the library duplicate check across folders. This
+            # used to force a retry on a short audio clip, which is weaker
+            # evidence and often lands on a "previously on" recap: Sort_Shows
+            # #227 relabeled BSG E07 (D1_t02) as E10 that way.
             claim_key = (show.lower() if show else "", season or 0, final_ep_num)
-            if claim_key in episode_claims:
-                if verbose:
-                    print(f"[WARN ] S{season:02d}E{final_ep_num:02d} already claimed by "
-                          f"{episode_claims[claim_key].name} — forcing audio retry")
-                return False, result, "conflict"
-            episode_claims[claim_key] = mkv
+            _note_shared_claim(claim_key, mkv, f"S{season:02d}E{final_ep_num:02d}")
 
             # Queue for Phase 2 reconciliation instead of renaming now. The
             # reconciler at the folder boundary may override final_ep_num /
@@ -3058,14 +3086,10 @@ def main(argv=None):
                     if verbose:
                         print("[WARN ] Blind identification without TMDB verification — accuracy not guaranteed.")
 
-                # Duplicate detection for blind mode
+                # Shared claims are left to duplicate resolution (see _phase1_finalize).
                 claim_key = (final_show.lower(), final_season, final_ep_num)
-                if claim_key in episode_claims:
-                    if verbose:
-                        print(f"[WARN ] {final_show} S{final_season:02d}E{final_ep_num:02d} already claimed by "
-                              f"{episode_claims[claim_key].name} — forcing audio retry")
-                    return False, result, "conflict"
-                episode_claims[claim_key] = mkv
+                _note_shared_claim(claim_key, mkv,
+                                   f"{final_show} S{final_season:02d}E{final_ep_num:02d}")
 
                 _queue_for_reconcile(folder, mkv, final_show, final_season, final_ep_num,
                                       final_title, conf, dur_m, tmdb_confirmed_clean,
@@ -3093,8 +3117,8 @@ def main(argv=None):
             """Identify with the best method available for this file. Season-match
             (pick from the season's TMDB synopses) whenever show + season + the
             episode list are known; the legacy free-guess prompt only for blind
-            mode or when TMDB has no episode list. Every retry stage (conflict,
-            subtitle+audio, multi-clip, deep clip) goes through here, so a retry
+            mode or when TMDB has no episode list. Every retry stage
+            (subtitle+audio, multi-clip, deep clip) goes through here, so a retry
             with more evidence never falls back to a weaker prompt."""
             if tmdb_eps_for_match and not folder_parse_failed:
                 return attempt_season_match(e_text, e_kind, tmdb_eps_for_match, stage=stage)
@@ -3151,23 +3175,6 @@ def main(argv=None):
                 tag = " (blind)"
             print(f"[QUEUE] held for folder reconciliation{tag}")
             continue
-
-        # Conflict: subtitle identified an already-claimed episode — retry with audio
-        if fail_code == "conflict" and audio_fallback_enabled and whisper_model is not None:
-            if verbose:
-                print("[RETRY] Duplicate episode from subtitles — forcing audio identification")
-            audio_tx, audio_start = attempt_audio_transcribe(PRIMARY_AUDIO_SECONDS, "CONFLICT-AUDIO", primary_start)
-            if audio_tx:
-                used_audio_primary += 1
-                conflict_kind = f"audio transcript (Whisper, conflict-retry {PRIMARY_AUDIO_SECONDS:.0f}s @ {audio_start:.0f}s)"
-                renamed_ok, first_result, fail_code = attempt_identify("CONFLICT-AUDIO", audio_tx, conflict_kind)
-                if renamed_ok:
-                    print("[QUEUE] held for folder reconciliation (after conflict audio retry)")
-                    continue
-            else:
-                if verbose:
-                    print("[RETRY] Audio unavailable for conflict retry")
-                fail_code = "conflict"
 
         # Low-confidence subtitle result: retry with subtitle + audio combined evidence.
         # This covers episodes where the subtitle beginning is generic but audio reveals more.
@@ -3309,12 +3316,6 @@ def main(argv=None):
                 extras_queue.append((mkv, show, season))
             else:
                 skipped_files.append({"file": mkv.name, "reason": reason})
-
-        if fail_code == "conflict":
-            skipped_conflict += 1
-            print("[SKIP ] duplicate episode — audio retry could not resolve conflict")
-            _queue_or_skip("duplicate episode — conflict unresolved")
-            continue
 
         if fail_code == "non_episode":
             skipped_non_episode += 1
@@ -3519,7 +3520,7 @@ def main(argv=None):
     print(f"  target exists/other:              {skipped_target_exists}")
 
     # Move unidentified files to Extras folders in the destination library.
-    if extras_queue:
+    if extras_queue and dest_root is not None:
         from collections import defaultdict
 
         def _next_extra_number(extras_dir: Path) -> int:
