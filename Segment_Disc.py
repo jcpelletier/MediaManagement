@@ -88,14 +88,37 @@ def decide_split_target(duration_s: float, runtimes_min: Sequence[float],
 _YEAR_SUFFIX_RE = re.compile(r"\s+(?:19|20)\d{2}$")
 
 
-def lookup_season_runtimes(folder: Path) -> Tuple[str, List[int]]:
+def _llm_parse_folder(folder_name: str) -> Tuple[Optional[str], Optional[int]]:
+    """Sort_TV's LLM folder parser (the same one its main loop uses), only when
+    a DeepSeek key is configured. It turns squashed disc labels like
+    KNIGHT_OF_SEVEN_KINGDOMS_S1_D2 into a TMDB-searchable title, which the
+    regex parser cannot."""
+    if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        return None, None
+    try:
+        from llm_deepseek import DeepSeekClient
+        from Sort_TV import parse_show_and_season_with_llm
+        return parse_show_and_season_with_llm(DeepSeekClient(), folder_name)
+    except Exception as e:
+        print(f"  (LLM folder parse unavailable: {e})", file=sys.stderr)
+        return None, None
+
+
+def lookup_season_runtimes(folder: Path) -> Tuple[str, List[int], bool]:
     """Resolve the folder's show/season and return (label, TMDB episode
-    runtimes in minutes). Returns ("", []) when anything is unavailable (no
-    API key, unparseable folder, no TMDB match, network error), which makes the
-    caller fall back to the conservative unknown-show threshold."""
+    runtimes in minutes, season_assumed). Returns ("", [], False) when anything
+    is unavailable (no API key, unparseable folder, no TMDB match, network
+    error), which makes the caller fall back to the conservative unknown-show
+    threshold.
+
+    When the show is known but the folder names no season (BATTLESTAR_GALACTICA)
+    the season 1 runtimes are returned with season_assumed=True: good enough to
+    estimate the show's episode LENGTH, not to decide whether a title is one
+    episode (see segment_one). Before this, an unknown season meant the 22 min
+    default, which cut 44 min BSG episodes into halves (Sort_Shows #220)."""
     api_key = os.environ.get("TMDB_API_KEY", "").strip()
     if not api_key:
-        return "", []
+        return "", [], False
     try:
         # Imported lazily: Sort_TV pulls in the LLM client and other deps that
         # the pure planner (and its tests) do not need.
@@ -103,27 +126,38 @@ def lookup_season_runtimes(folder: Path) -> Tuple[str, List[int]]:
                              parse_show_and_season_from_folder)
     except Exception as e:
         print(f"  (runtime lookup unavailable: {e})", file=sys.stderr)
-        return "", []
+        return "", [], False
 
-    show, season = None, None
+    names: List[str] = []
+    season: Optional[int] = None
     hints_path = folder / "sort_hints.json"
     for hints in (_read_json(hints_path), find_sibling_disc_hints(folder)):
         if hints and str(hints.get("show", "")).strip() and isinstance(hints.get("season"), int):
-            show, season = str(hints["show"]).strip(), hints["season"]
+            names, season = [str(hints["show"]).strip()], hints["season"]
             break
-    if not show:
-        show, season = parse_show_and_season_from_folder(folder.name)
-    if not show or not isinstance(season, int) or season < 1:
-        return "", []
+    if not names:
+        llm_show, llm_season = _llm_parse_folder(folder.name)
+        rx_show, rx_season = parse_show_and_season_from_folder(folder.name)
+        names = [n for n in (llm_show, rx_show) if n]
+        season = llm_season or rx_season
+    if not names:
+        print(f"  (runtime lookup: no show name in folder {folder.name!r})", file=sys.stderr)
+        return "", [], False
+
+    season_assumed = not isinstance(season, int) or season < 1
+    if season_assumed:
+        season = 1
+
+    # Folder names often carry the premiere year ("OUTLANDER_2014_SEASON_6"),
+    # which TMDB's free-text search does not match; retry without it.
+    candidates: List[str] = []
+    for name in names:
+        for cand in (name, _YEAR_SUFFIX_RE.sub("", name)):
+            if cand and cand.lower() not in {c.lower() for c in candidates}:
+                candidates.append(cand)
 
     client = TmdbClient(api_key)
     try:
-        # Folder names often carry the premiere year ("OUTLANDER_2014_SEASON_6"),
-        # which TMDB's free-text search does not match; retry without it.
-        candidates = [show]
-        stripped = _YEAR_SUFFIX_RE.sub("", show)
-        if stripped and stripped != show:
-            candidates.append(stripped)
         for name in candidates:
             tmdb_show = client.find_tv(name)
             if not tmdb_show:
@@ -131,10 +165,15 @@ def lookup_season_runtimes(folder: Path) -> Tuple[str, List[int]]:
             eps = client.get_season_episodes(tmdb_show.tv_id, season)
             runtimes = [e.runtime for e in eps if e.runtime]
             if runtimes:
-                return f"{tmdb_show.name} S{season:02d}", runtimes
+                label = f"{tmdb_show.name} S{season:02d}"
+                if season_assumed:
+                    label += " (season not in folder name; S01 runtimes used as episode length)"
+                return label, runtimes, season_assumed
     except Exception as e:
         print(f"  (TMDB runtime lookup failed: {e})", file=sys.stderr)
-    return "", []
+        return "", [], False
+    print(f"  (runtime lookup: no TMDB runtimes for {candidates} season {season})", file=sys.stderr)
+    return "", [], False
 
 
 def _read_json(path: Path) -> Optional[dict]:
@@ -255,12 +294,29 @@ class RuntimeLookup:
     def __init__(self, folder: Path, enabled: bool = True):
         self.folder = folder
         self.enabled = enabled
-        self._result: Optional[Tuple[str, List[int]]] = None
+        self._result: Optional[Tuple[str, List[int], bool]] = None
 
-    def get(self) -> Tuple[str, List[int]]:
+    def get(self) -> Tuple[str, List[int], bool]:
         if self._result is None:
-            self._result = lookup_season_runtimes(self.folder) if self.enabled else ("", [])
+            self._result = lookup_season_runtimes(self.folder) if self.enabled else ("", [], False)
         return self._result
+
+
+def choose_split(duration_s: float, runtimes_min: Sequence[float], season_assumed: bool,
+                 min_split_minutes: float = DEFAULT_MIN_SPLIT_MINUTES,
+                 episode_minutes: Optional[float] = None) -> Tuple[Optional[float], str]:
+    """decide_split_target, aware of where the runtimes came from. Pure.
+
+    With the real season's runtimes, the season band decides. With runtimes
+    from an ASSUMED season (folder named no season), the decision stays on the
+    conservative unknown-show threshold (only titles Sort_TV would reject
+    anyway are split), but the split length comes from the show's real
+    episode length instead of the 22 min default."""
+    runtimes = [float(r) for r in runtimes_min if r and r > 0]
+    if season_assumed and runtimes:
+        length = episode_minutes or statistics.median(runtimes)
+        return decide_split_target(duration_s, [], min_split_minutes, length)
+    return decide_split_target(duration_s, runtimes, min_split_minutes, episode_minutes)
 
 
 def segment_one(src: Path, out_dir: Path, episode_minutes: Optional[float],
@@ -273,9 +329,9 @@ def segment_one(src: Path, out_dir: Path, episode_minutes: Optional[float],
     duration = ffprobe_duration(src)
     if duration and duration < LOOKUP_FLOOR_MINUTES * 60:
         return False  # far too short to be a concatenation
-    label, season_runtimes = runtimes.get() if runtimes else ("", [])
-    target_s, reason = decide_split_target(duration, season_runtimes,
-                                           min_split_minutes, episode_minutes)
+    label, season_runtimes, season_assumed = runtimes.get() if runtimes else ("", [], False)
+    target_s, reason = choose_split(duration, season_runtimes, season_assumed,
+                                    min_split_minutes, episode_minutes)
     if target_s is None:
         if season_runtimes or duration >= 60 * 60:
             # Log the long-title decisions; quiet for ordinary short ones.

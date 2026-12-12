@@ -157,10 +157,14 @@ class _FakeTmdb:
 
     def find_tv(self, name):
         _FakeTmdb.queries.append(name)
-        return {"outlander": _FakeShow(56570, "Outlander")}.get(name.lower())
+        return {"outlander": _FakeShow(56570, "Outlander"),
+                "battlestar galactica": _FakeShow(1972, "Battlestar Galactica"),
+                "knight of seven kingdoms": _FakeShow(224372, "A Knight of the Seven Kingdoms"),
+                }.get(name.lower())
 
     def get_season_episodes(self, tv_id, season):
-        return [_FakeEp(r) for r in ({6: OUTLANDER_S6}.get(season, []) + [None])]
+        table = {56570: {6: OUTLANDER_S6}, 1972: {1: BSG_S1}, 224372: {1: KNIGHT_S1}}
+        return [_FakeEp(r) for r in (table.get(tv_id, {}).get(season, []) + [None])]
 
 
 @pytest.fixture
@@ -168,6 +172,7 @@ def fake_tmdb(monkeypatch):
     import Sort_TV
     import Segment_Disc
     monkeypatch.setenv("TMDB_API_KEY", "test")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # regex parser only, no LLM call
     monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
     _FakeTmdb.queries = []
     return Segment_Disc
@@ -176,9 +181,10 @@ def fake_tmdb(monkeypatch):
 def test_lookup_strips_year_from_folder_name(fake_tmdb, tmp_path):
     folder = tmp_path / "OUTLANDER_2014_SEASON_6_DISC_1"
     folder.mkdir()
-    label, runtimes = fake_tmdb.lookup_season_runtimes(folder)
+    label, runtimes, assumed = fake_tmdb.lookup_season_runtimes(folder)
     assert label == "Outlander S06"
     assert runtimes == OUTLANDER_S6
+    assert assumed is False
     assert _FakeTmdb.queries == ["OUTLANDER 2014", "OUTLANDER"]
 
 
@@ -186,8 +192,8 @@ def test_lookup_prefers_sort_hints(fake_tmdb, tmp_path):
     folder = tmp_path / "SOME_BOX_SET_D1"
     folder.mkdir()
     (folder / "sort_hints.json").write_text(json.dumps({"show": "Outlander", "season": 6}))
-    label, runtimes = fake_tmdb.lookup_season_runtimes(folder)
-    assert label == "Outlander S06" and runtimes == OUTLANDER_S6
+    label, runtimes, assumed = fake_tmdb.lookup_season_runtimes(folder)
+    assert label == "Outlander S06" and runtimes == OUTLANDER_S6 and not assumed
 
 
 def test_lookup_without_api_key_falls_back(monkeypatch, tmp_path):
@@ -195,4 +201,52 @@ def test_lookup_without_api_key_falls_back(monkeypatch, tmp_path):
     monkeypatch.delenv("TMDB_API_KEY", raising=False)
     folder = tmp_path / "OUTLANDER_2014_SEASON_6_DISC_1"
     folder.mkdir()
-    assert Segment_Disc.lookup_season_runtimes(folder) == ("", [])
+    assert Segment_Disc.lookup_season_runtimes(folder) == ("", [], False)
+
+
+# ---------------------------------------------------------------------------
+# Sort_Shows #219/#220: Play-All titles split at the 22 min default because the
+# folder named no season (BATTLESTAR_GALACTICA) or used "S1" (KNIGHT_..._S1_D2).
+# ---------------------------------------------------------------------------
+
+BSG_S1 = [44] * 13
+KNIGHT_S1 = [42, 31, 34, 36, 33, 31]
+
+
+def test_lookup_reads_short_season_token(fake_tmdb, tmp_path):
+    folder = tmp_path / "KNIGHT_OF_SEVEN_KINGDOMS_S1_D2"
+    folder.mkdir()
+    label, runtimes, assumed = fake_tmdb.lookup_season_runtimes(folder)
+    assert runtimes == KNIGHT_S1 and not assumed
+    assert label.startswith("A Knight of the Seven Kingdoms S01")
+
+
+def test_lookup_without_season_assumes_s01_for_length(fake_tmdb, tmp_path):
+    folder = tmp_path / "BATTLESTAR_GALACTICA"
+    folder.mkdir()
+    label, runtimes, assumed = fake_tmdb.lookup_season_runtimes(folder)
+    assert runtimes == BSG_S1 and assumed is True
+    assert "S01" in label
+
+
+def test_assumed_season_splits_at_show_episode_length():
+    from Segment_Disc import choose_split
+    # B1_t00 (182.6 min) and B1_t04 (132.1 min) from Sort_Shows #220.
+    target, _ = choose_split(182.6 * 60, BSG_S1, season_assumed=True)
+    assert target == 44 * 60
+    target, _ = choose_split(132.1 * 60, BSG_S1, season_assumed=True)
+    assert target == 44 * 60
+
+
+def test_assumed_season_keeps_conservative_split_decision():
+    from Segment_Disc import choose_split
+    # D9_t11 (63.3 min) is over the S01 band (52.8) but the season is only
+    # assumed, so it must stay whole, exactly as before.
+    target, _ = choose_split(63.3 * 60, BSG_S1, season_assumed=True)
+    assert target is None
+
+
+def test_known_season_still_uses_band():
+    from Segment_Disc import choose_split
+    target, _ = choose_split(101.8 * 60, KNIGHT_S1, season_assumed=False)
+    assert target is not None and abs(target - 33.5 * 60) < 1

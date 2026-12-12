@@ -23,6 +23,10 @@ DEFAULT_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-flash")
 
 T = TypeVar("T", bound=BaseModel)
 
+# Upper bound when a truncated (finish_reason=length) reply is retried with a
+# doubled max_tokens.
+MAX_TOKENS_CEILING = 8192
+
 
 class DeepSeekError(RuntimeError):
     """Raised when a DeepSeek request fails (HTTP error or unparseable output)."""
@@ -126,14 +130,23 @@ class DeepSeekClient:
                 raise DeepSeekError(f"DeepSeek error {r.status_code}: {r.text[:300]}")
 
             try:
-                content = r.json()["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, ValueError) as e:
+                choice = r.json()["choices"][0]
+                content = choice["message"].get("content") or ""
+                finish_reason = choice.get("finish_reason")
+            except (KeyError, IndexError, ValueError, AttributeError) as e:
                 raise DeepSeekError(f"Unexpected DeepSeek response shape: {e}")
 
             try:
                 return schema.model_validate_json(_strip_code_fences(content))
             except ValidationError as e:
-                last_err = e  # malformed object — retry once more
+                last_err = e  # malformed object: retry
+                # Hit the token limit: the JSON was cut off (or never started).
+                # Resending the same request fails the same way, so give the
+                # next attempt more room.
+                if finish_reason == "length":
+                    payload["max_tokens"] = min(int(payload["max_tokens"]) * 2, MAX_TOKENS_CEILING)
+                    last_err = DeepSeekError(
+                        f"response truncated at max_tokens (finish_reason=length): {e}")
                 continue
 
         raise DeepSeekError(f"DeepSeek request failed after {retries + 1} attempts: {last_err}")
