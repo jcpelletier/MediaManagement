@@ -48,6 +48,14 @@ if extras:
     for ex in extras:
         lines.append(f"  • {ex}")
 
+duplicates = s.get("duplicates", [])
+if duplicates:
+    where = s.get("duplicates_dir") or "the Duplicates folder"
+    lines.append(f"\n♻️ {len(duplicates)} episode(s) were already in the library "
+                 f"(other copy moved to {where}):")
+    for d in duplicates:
+        lines.append(f"  • {d['episode']}: kept {d['kept']} ({d['reason']})")
+
 if skipped:
     lines.append(f"\n⚠️ {len(skipped)} file(s) could not be handled:")
     for item in skipped:

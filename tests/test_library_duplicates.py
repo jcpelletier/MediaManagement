@@ -1,0 +1,174 @@
+"""Re-ripping episodes that are already in the library.
+
+Before this check, a re-rip of S01E02 moved in as .mkv next to the library's
+.mp4 (the exact-filename guard never matched across extensions), and the
+nightly `Convert_Video.py --overwrite` then replaced the library copy with no
+comparison. Now the better copy stays and the other is moved aside, never
+deleted.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+
+import Sort_TV
+from Sort_TV import (EpisodeCopy, TmdbEpisode, episode_sidecars, find_library_episode_files,
+                     move_aside, pick_better_copy)
+
+
+# --- pick_better_copy -------------------------------------------------------
+
+def _c(dur, height=480, name="x.mkv"):
+    return EpisodeCopy(Path(name), dur, height)
+
+
+def test_same_quality_keeps_library_copy():
+    which, _ = pick_better_copy(_c(22.1), _c(22.0), 22)
+    assert which == "old"
+
+
+def test_misidentified_rip_never_replaces_a_fitting_episode():
+    # A 17.9 min Play-All piece wrongly matched to a 44 min episode.
+    which, reason = pick_better_copy(_c(17.9), _c(44.0), 44)
+    assert which == "old" and "fits" in reason
+
+
+def test_truncated_library_copy_is_replaced():
+    which, _ = pick_better_copy(_c(44.0), _c(31.0), 44)
+    assert which == "new"
+
+
+def test_bluray_upgrade_replaces_dvd():
+    which, reason = pick_better_copy(_c(44.0, 1080), _c(44.0, 480), 44)
+    assert which == "new" and "1080p" in reason
+
+
+def test_dvd_rip_does_not_replace_bluray():
+    which, _ = pick_better_copy(_c(44.0, 480), _c(44.0, 1080), 44)
+    assert which == "old"
+
+
+def test_pal_vs_ntsc_is_not_an_upgrade():
+    which, _ = pick_better_copy(_c(44.0, 576), _c(44.0, 480), 44)
+    assert which == "old"
+
+
+def test_no_tmdb_runtime_prefers_longer_copy():
+    which, _ = pick_better_copy(_c(44.0), _c(30.0), None)
+    assert which == "new"
+
+
+# --- library file helpers ---------------------------------------------------
+
+def test_finds_episode_regardless_of_title_and_extension(tmp_path):
+    season = tmp_path / "Season 01"
+    season.mkdir()
+    for n in ["Show - S01E02 - Old Title.mp4", "Show - S01E02 - Old Title.en.srt",
+              "Show - S01E20 - Other.mp4", "Show - S01E03 - Next.mp4"]:
+        (season / n).write_text("x")
+    found = find_library_episode_files(season, 1, 2)
+    assert [p.name for p in found] == ["Show - S01E02 - Old Title.mp4"]
+
+
+def test_sidecars_follow_their_video(tmp_path):
+    for n in ["A - S01E02 - T.mp4", "A - S01E02 - T.en.srt", "A - S01E02 - T-thumb.jpg",
+              "A - S01E02 - T2.mp4"]:
+        (tmp_path / n).write_text("x")
+    names = [p.name for p in episode_sidecars(tmp_path / "A - S01E02 - T.mp4")]
+    assert names == ["A - S01E02 - T-thumb.jpg", "A - S01E02 - T.en.srt", "A - S01E02 - T.mp4"]
+
+
+def test_move_aside_never_overwrites(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "e.mkv").write_text("new")
+    (dst / "e.mkv").write_text("earlier")
+    moved = move_aside([src / "e.mkv"], dst)
+    assert moved[0].name == "e (dup 2).mkv"
+    assert (dst / "e.mkv").read_text() == "earlier"
+
+
+# --- end to end through Sort_TV.main (LLM, TMDB and ffprobe faked) ----------
+
+EPISODES = [TmdbEpisode(n, f"Title {n}", 22, f"synopsis {n}") for n in range(1, 6)]
+
+
+class _FakeTmdb:
+    def __init__(self, api_key, timeout_s=10.0):
+        pass
+
+    def find_tv(self, name):
+        return Sort_TV.TmdbShow(tv_id=1, name="Show")
+
+    def find_tv_id(self, name):
+        return 1
+
+    def get_season_episodes(self, tv_id, season):
+        return EPISODES
+
+
+class _FakeLLM:
+    """Season-match answers come from the file name: d1_eN.mkv is episode N."""
+
+    def __init__(self, *a, **k):
+        pass
+
+    def parse(self, *, system, user, schema, model=None, max_tokens=1024, **k):
+        import re
+        n = int(re.search(r"FILE: d1_e(\d+)\.mkv", user).group(1))
+        return schema(is_episode=True, episode_number=n, episode_title=f"Title {n}",
+                      summary="s", confidence=0.97, notes="")
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    src = tmp_path / "Processed" / "SHOW_S1_D1"
+    dest = tmp_path / "Media" / "Shows"
+    season = dest / "Show" / "Season 01"
+    src.mkdir(parents=True)
+    season.mkdir(parents=True)
+    (src / "sort_hints.json").write_text(json.dumps({"show": "Show", "season": 1}))
+    for n in (1, 2, 3):
+        (src / f"d1_e{n}.mkv").write_text(f"rip {n}")
+    # Library already has E02 (good) and E03 (truncated), both converted .mp4.
+    (season / "Show - S01E02 - Title 2.mp4").write_text("lib 2")
+    (season / "Show - S01E02 - Title 2.en.srt").write_text("subs 2")
+    (season / "Show - S01E03 - Title 3.mp4").write_text("lib 3")
+
+    durations = {"d1_e1.mkv": 22.0, "d1_e2.mkv": 22.1, "d1_e3.mkv": 22.0,
+                 "Show - S01E02 - Title 2.mp4": 22.0, "Show - S01E03 - Title 3.mp4": 11.0}
+    monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
+    monkeypatch.setattr(Sort_TV, "DeepSeekClient", _FakeLLM)
+    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds", lambda p: durations[Path(p).name] * 60)
+    monkeypatch.setattr(Sort_TV, "ffprobe_video_height", lambda p: 480)
+    monkeypatch.setattr(Sort_TV, "ffprobe_subtitle_streams", lambda p: [])
+    monkeypatch.setattr(Sort_TV, "extract_subtitle_full", lambda p: f"dialogue of {Path(p).name}")
+    return tmp_path, src, dest, season
+
+
+def test_rerip_keeps_better_copies_and_moves_the_rest_aside(library):
+    tmp_path, src, dest, season = library
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(tmp_path / "Processed"), "--dest", str(dest),
+                  "--no-audio-fallback", "--tmdb-api-key", "test", "--quiet",
+                  "--summary-json", str(summary)])
+
+    aside = tmp_path / "Media" / "Duplicates" / "Shows" / "Show" / "Season 01"
+    names = sorted(p.name for p in season.iterdir())
+    # E01 new; E02 library copy kept (same quality); E03 replaced (library copy truncated).
+    assert names == ["Show - S01E01 - Title 1.mkv",
+                     "Show - S01E02 - Title 2.en.srt", "Show - S01E02 - Title 2.mp4",
+                     "Show - S01E03 - Title 3.mkv"]
+    assert (season / "Show - S01E02 - Title 2.mp4").read_text() == "lib 2"
+    assert sorted(p.name for p in aside.iterdir()) == ["Show - S01E03 - Title 3.mp4", "d1_e2.mkv"]
+
+    s = json.loads(summary.read_text())
+    kept = {d["episode"]: d["kept"] for d in s["duplicates"]}
+    assert kept == {"Show - S01E02 - Title 2": "library copy",
+                    "Show - S01E03 - Title 3": "new rip"}
+    decisions = {r["src"]: r["decision"] for r in s["results"]}
+    assert decisions["d1_e2.mkv"] == "duplicate"
+    assert decisions["d1_e3.mkv"] == "renamed"

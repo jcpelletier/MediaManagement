@@ -775,7 +775,14 @@ def parse_show_and_season_from_folder(folder_name: str) -> Tuple[Optional[str], 
     name = re.sub(r"\s+", " ", name)
 
     m = re.search(r"\bSeason\s*(\d{1,2})\b", name, flags=re.IGNORECASE)
+    if not m:
+        # Short form: "KNIGHT_OF_SEVEN_KINGDOMS_S1_D2" -> S1. Requires a
+        # standalone token (S + 1-2 digits) so names like "S Club 7" or
+        # "S01E05" fragments are not misread.
+        m = re.search(r"\bS(\d{1,2})\b", name, flags=re.IGNORECASE)
     season = int(m.group(1)) if m else None
+    if season is not None and season < 1:
+        season, m = None, None
 
     show = name
     if m:
@@ -1248,25 +1255,18 @@ def call_llm_match_against_season(
         f"Return only the JSON object."
     )
 
-    try:
-        result = client.parse(
-            system="Return only the structured JSON result matching the schema.",
-            user=prompt,
-            schema=_SeasonMatch,
-            model=model,
-            max_tokens=1024,
-        )
-    except Exception as e:
-        return {
-            "is_episode": False,
-            "show": show,
-            "season": season,
-            "episode_number": None,
-            "episode_title": None,
-            "summary": "",
-            "confidence": 0.0,
-            "notes": f"LLM call failed: {e}",
-        }
+    # Failures propagate to the caller (attempt_season_match turns them into
+    # fail_code "llm_error"). They used to be returned as is_episode=False,
+    # which routed real episodes to Extras as "non-episode" whenever DeepSeek
+    # returned empty or truncated JSON (Sort_Shows #220: BSG D1_t02, E1_t00).
+    # 2048 tokens: the summary + notes response was being cut off at 1024.
+    result = client.parse(
+        system="Return only the structured JSON result matching the schema.",
+        user=prompt,
+        schema=_SeasonMatch,
+        model=model,
+        max_tokens=2048,
+    )
 
     # Snap the title to the canonical TMDB title for the picked episode so
     # the rename uses the source-of-truth string regardless of how the LLM
@@ -1471,6 +1471,121 @@ def _runtime_disagrees(
     return delta > tolerance
 
 
+def dup_claim_rank(entry: Dict[str, Any], ep_num: int,
+                   tmdb_eps: List["TmdbEpisode"]) -> Tuple[bool, float, str]:
+    """Sort key for files that claim the same episode (lowest wins).
+
+    A file whose duration fits the episode's TMDB runtime beats one that does
+    not, then higher confidence wins, then filename. Without the runtime rule a
+    17.9 min piece of a split Play-All title competed on confidence alone with
+    the real 48.5 min episode (Sort_Shows #220: 0.95 vs 0.97 for BSG E02) and
+    could have landed in the library as the episode."""
+    canon = next((e for e in tmdb_eps if e.episode_number == ep_num), None)
+    misfit = _runtime_disagrees(canon.runtime if canon else None, entry.get("dur_m"))
+    return (misfit, -float(entry.get("confidence", 0.0)), entry["mkv"].name)
+
+
+LIBRARY_VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi"}
+
+
+@dataclass
+class EpisodeCopy:
+    """What we know about one copy of an episode when deciding which to keep."""
+    path: Path
+    dur_m: Optional[float]
+    height: Optional[int]   # video height in pixels (480 DVD, 1080 Blu-ray)
+
+
+# Resolutions closer than this are the same source class (NTSC 480 vs PAL 576).
+_HEIGHT_UPGRADE_PX = 100
+
+
+def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
+                     canon_runtime: Optional[int]) -> Tuple[str, str]:
+    """Decide whether a freshly identified episode should replace the copy
+    already in the library. Pure. Returns ("new" or "old", reason).
+
+    In order: a copy whose length fits the TMDB runtime beats one that does
+    not (catches a misidentified or truncated file); a clearly higher
+    resolution wins (Blu-ray over DVD); a clearly different length goes to the
+    one closer to the TMDB runtime, or the longer one when TMDB has no runtime
+    (a short copy is usually truncated). Anything else keeps the library copy,
+    so a re-rip of an episode you already have causes no churn. File size is
+    deliberately not used: a raw MPEG-2 rip is always bigger than the library's
+    h264 re-encode of the same disc."""
+    new_fit = not _runtime_disagrees(canon_runtime, new.dur_m)
+    old_fit = not _runtime_disagrees(canon_runtime, old.dur_m)
+    if new_fit != old_fit:
+        which = "new" if new_fit else "old"
+        loser = old if new_fit else new
+        return which, (f"only the {'new rip' if new_fit else 'library copy'} fits the "
+                       f"{canon_runtime} min TMDB runtime (other is {loser.dur_m or 0:.1f} min)")
+
+    if new.height and old.height and abs(new.height - old.height) >= _HEIGHT_UPGRADE_PX:
+        which = "new" if new.height > old.height else "old"
+        return which, f"higher resolution ({max(new.height, old.height)}p vs {min(new.height, old.height)}p)"
+
+    if new.dur_m and old.dur_m:
+        diff = abs(new.dur_m - old.dur_m)
+        if diff > max(2.0, 0.05 * max(new.dur_m, old.dur_m)):
+            if canon_runtime:
+                which = "new" if abs(new.dur_m - canon_runtime) < abs(old.dur_m - canon_runtime) else "old"
+                return which, (f"closer to the {canon_runtime} min TMDB runtime "
+                               f"(new {new.dur_m:.1f} min, library {old.dur_m:.1f} min)")
+            which = "new" if new.dur_m > old.dur_m else "old"
+            return which, (f"longer copy kept, shorter one likely truncated "
+                           f"(new {new.dur_m:.1f} min, library {old.dur_m:.1f} min)")
+
+    return "old", "no clear quality difference; keeping the library copy"
+
+
+def find_library_episode_files(season_dir: Path, season: int, ep: int) -> List[Path]:
+    """Video files in a library season folder that hold SxxEyy, whatever their
+    title or extension (the library is .mp4, new rips are .mkv, and TMDB titles
+    change, so an exact-filename check misses real duplicates)."""
+    if not season_dir.is_dir():
+        return []
+    pat = re.compile(rf"\bS{season:02d}E{ep:02d}(?!\d)", re.IGNORECASE)
+    return sorted(p for p in season_dir.iterdir()
+                  if p.is_file() and p.suffix.lower() in LIBRARY_VIDEO_EXTS and pat.search(p.name))
+
+
+def episode_sidecars(video: Path) -> List[Path]:
+    """The video plus files that belong to it by name (subtitles such as
+    '<stem>.en.srt', Jellyfin '<stem>.nfo' / '<stem>-thumb.jpg')."""
+    stem = video.stem
+    try:
+        siblings = list(video.parent.iterdir())
+    except OSError:
+        return [video]
+    return sorted(p for p in siblings if p.is_file()
+                  and (p == video or p.name.startswith(stem + ".") or p.name.startswith(stem + "-")))
+
+
+def move_aside(files: List[Path], target_dir: Path) -> List[Path]:
+    """Move files into target_dir without overwriting anything there."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    moved: List[Path] = []
+    for f in files:
+        dst = target_dir / f.name
+        n = 2
+        while dst.exists():
+            dst = target_dir / f"{f.stem} (dup {n}){f.suffix}"
+            n += 1
+        shutil.move(str(f), str(dst))
+        moved.append(dst)
+    return moved
+
+
+def ffprobe_video_height(path: Path) -> Optional[int]:
+    rc, out, _ = run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=height", "-of", "default=nw=1:nk=1", str(path)])
+    try:
+        return int(out.strip().splitlines()[0]) if rc == 0 and out.strip() else None
+    except (ValueError, IndexError):
+        return None
+
+
 def verify_or_correct_with_tmdb(
     tmdb: TmdbClient,
     show: str,
@@ -1654,6 +1769,10 @@ def main(argv=None):
                          "Creates <Show>/Season NN/ subdirs as needed. Omit to rename files in place.")
     ap.add_argument("--model", default="deepseek-v4-flash", help="DeepSeek model for episode identification when folder/season is known (default: deepseek-v4-flash)")
     ap.add_argument("--blind-model", default="deepseek-v4-flash", help="DeepSeek model for blind identification (no folder hint; default: deepseek-v4-flash)")
+    ap.add_argument("--duplicates-dir", default=None,
+                    help="Where the losing copy goes when an identified episode is already in the "
+                         "library (see pick_better_copy). Default: <dest>/../Duplicates/<dest name>, "
+                         "e.g. /mnt/media/Media/Duplicates/Shows, which Jellyfin does not scan.")
     ap.add_argument("--min-minutes", type=float, default=6.0, help="Skip files shorter than this (default: 6). Low enough to keep short-form kids' episodes, e.g. Bluey (~7 min, often just under).")
     ap.add_argument("--max-minutes", type=float, default=100.0, help="Skip files longer than this (default: 100)")
     ap.add_argument("--min-confidence", type=float, default=0.85, help="Only consider LLM result when confidence >= this (default: 0.85)")
@@ -1703,6 +1822,11 @@ def main(argv=None):
     _reset_rename_log()
 
     dest_root: Optional[Path] = Path(args.dest).expanduser().resolve() if args.dest else None
+    duplicates_root: Optional[Path] = None
+    if args.duplicates_dir:
+        duplicates_root = Path(args.duplicates_dir).expanduser().resolve()
+    elif dest_root is not None:
+        duplicates_root = dest_root.parent / "Duplicates" / dest_root.name
 
     verbose = not args.quiet
     audio_fallback_enabled = (not args.no_audio_fallback) and bool(args.audio_fallback)
@@ -1810,6 +1934,7 @@ def main(argv=None):
     skipped_files: List[dict] = []     # {"file": str, "reason": str} per truly unresolvable skip
     extras_queue: List[Tuple[Path, str, int]] = []  # (path, show, season) — unidentified files to move to Extras
     extras_moved: List[str] = []       # "Show - S01 - Extra_N.mkv" per file moved to Extras
+    duplicate_log: List[dict] = []     # one record per identified episode that was already in the library
 
     used_subtitles = 0
     used_audio_primary = 0
@@ -2068,6 +2193,63 @@ def main(argv=None):
             return consensus_shift
         return 0
 
+    def _resolve_library_duplicate(entry: Dict[str, Any], show: str, season: int,
+                                   ep_num: int, title: str,
+                                   ep_obj: Optional[TmdbEpisode]) -> bool:
+        """The episode about to be moved in may already be in the library. Keep
+        the better copy (pick_better_copy) and move the other one, with its
+        subtitle/metadata sidecars, to duplicates_root. Nothing is deleted.
+        Returns True when the new file should still be moved into the library."""
+        if dest_root is None or duplicates_root is None:
+            return True
+        show_dir = resolve_show_dir_name(dest_root, sanitize_filename(show))
+        season_dir = dest_root / show_dir / f"Season {season:02d}"
+        existing = find_library_episode_files(season_dir, season, ep_num)
+        if not existing:
+            return True
+
+        canon_rt = ep_obj.runtime if ep_obj else None
+        new_copy = EpisodeCopy(entry["mkv"], entry.get("dur_m"), ffprobe_video_height(entry["mkv"]))
+        label = f"{sanitize_filename(show)} - S{season:02d}E{ep_num:02d} - {sanitize_filename(title)}"
+        aside_dir = duplicates_root / show_dir / f"Season {season:02d}"
+
+        verdicts = []
+        for old in existing:
+            ds = ffprobe_duration_seconds(old)
+            old_copy = EpisodeCopy(old, ds / 60.0 if ds else None, ffprobe_video_height(old))
+            verdicts.append((old, *pick_better_copy(new_copy, old_copy, canon_rt)))
+
+        losing = [(old, why) for old, which, why in verdicts if which == "old"]
+        dry = "DRYRUN " if args.dry_run else ""
+        if losing:
+            # Some library copy is at least as good: keep the library as is.
+            old, why = losing[0]
+            print(f"[DUPE ] {dry}S{season:02d}E{ep_num:02d} already in library as {old.name}; "
+                  f"keeping it ({why}). New rip -> {aside_dir}")
+            if not args.dry_run:
+                move_aside([entry["mkv"]], aside_dir)
+            duplicate_log.append({"episode": label, "kept": "library copy", "reason": why,
+                                  "moved_aside": [entry["mkv"].name],
+                                  "src": entry["mkv"].name, "folder": entry["mkv"].parent.name})
+            return False
+
+        # The new rip beats every library copy: move those (and their
+        # sidecars) aside so the nightly --overwrite conversion cannot clobber
+        # or double up on them, then let the normal move proceed.
+        why = verdicts[0][2]
+        moved_names: List[str] = []
+        for old, _which, _why in verdicts:
+            files = episode_sidecars(old)
+            moved_names += [f.name for f in files]
+            print(f"[DUPE ] {dry}S{season:02d}E{ep_num:02d}: new rip replaces {old.name} ({_why}); "
+                  f"old copy + {len(files) - 1} sidecar(s) -> {aside_dir}")
+            if not args.dry_run:
+                move_aside(files, aside_dir)
+        duplicate_log.append({"episode": label, "kept": "new rip", "reason": why,
+                              "moved_aside": moved_names,
+                              "src": entry["mkv"].name, "folder": entry["mkv"].parent.name})
+        return True
+
     def _flush_folder(folder_key: str) -> None:
         """Bug 152 rewrite: the reconciler used to impose a contiguous-run
         + offset-search + synopsis-shift model on the folder's Phase 1
@@ -2115,8 +2297,7 @@ def main(argv=None):
             if len(group) == 1:
                 winners.append(group[0])
                 continue
-            group.sort(key=lambda e: (-float(e.get("confidence", 0.0)),
-                                       e["mkv"].name))
+            group.sort(key=lambda e: dup_claim_rank(e, ep_num, tmdb_eps))
             winner = group[0]
             winners.append(winner)
             for loser in group[1:]:
@@ -2145,6 +2326,10 @@ def main(argv=None):
             ep_obj = next((x for x in tmdb_eps if x.episode_number == assigned_ep), None)
             if ep_obj:
                 assigned_title = ep_obj.name
+
+            if not _resolve_library_duplicate(entry, show, season, assigned_ep,
+                                              assigned_title, ep_obj):
+                continue
 
             ok = rename_and_move(entry["mkv"], show, season, assigned_ep,
                                  assigned_title, args.dry_run, dest_root)
@@ -2335,6 +2520,11 @@ def main(argv=None):
                     ep_num, ep_title = os_match
                     if verbose:
                         print(f"[OSDB ] exact match -> S{season:02d}E{ep_num:02d} \"{ep_title}\"")
+                    _os_ep_obj = next((x for x in (_get_tmdb_eps(show, season) or [])
+                                       if x.episode_number == ep_num), None)
+                    if not _resolve_library_duplicate({"mkv": mkv, "dur_m": dur_m}, show, season,
+                                                      ep_num, ep_title, _os_ep_obj):
+                        continue
                     ok = rename_and_move(mkv, show, season, ep_num, ep_title, args.dry_run, dest_root)
                     if ok:
                         print("[DONE ] renamed (OpenSubtitles exact match)")
@@ -2348,27 +2538,32 @@ def main(argv=None):
                     print("[OSDB ] lookup completed, no exact match")
 
         streams = ffprobe_subtitle_streams(mkv)
+        bitmap_subs = bool(streams) and subtitles_are_bitmap_only(streams)
         if verbose:
             print(f"[SUBS ] {summarize_subtitle_streams(streams)}")
-            if streams and subtitles_are_bitmap_only(streams):
-                print("[SUBS ] bitmap-only (PGS/VobSub) -> audio fallback needed")
+            if bitmap_subs:
+                print("[SUBS ] bitmap-only (PGS/VobSub) -> OCR, audio fallback if OCR fails")
 
         evidence_text = None
         evidence_kind = None
 
-        if not (streams and subtitles_are_bitmap_only(streams)):
-            # Bug 152 rewrite: pull the full post-intro dialogue (no
-            # windowing, no 4K-char cap) as a single block. The
-            # season-match identifier sees ~10-15K chars of actual plot
-            # beats per file, plenty to disambiguate against the season's
-            # 22 synopses in one constrained-choice LLM call.
-            subtitle_full = extract_subtitle_full(mkv)
-            if subtitle_full:
-                evidence_text = subtitle_full
-                evidence_kind = "subtitle (full post-intro dialogue)"
-                used_subtitles += 1
-                if verbose:
-                    print(f"[EVID ] subtitle full ({len(subtitle_full)} chars)")
+        # Bug 152 rewrite: pull the full post-intro dialogue (no windowing,
+        # no 4K-char cap) as a single block. The season-match identifier sees
+        # ~10-15K chars of actual plot beats per file, plenty to disambiguate
+        # against the season's synopses in one constrained-choice LLM call.
+        # For bitmap-only tracks (every DVD: VobSub) extract_subtitle_full
+        # OCRs the track instead. This used to be gated on "not bitmap-only",
+        # which made the OCR path unreachable and left DVDs with a single
+        # Whisper clip as their only evidence.
+        subtitle_full = extract_subtitle_full(mkv)
+        if subtitle_full:
+            evidence_text = subtitle_full
+            evidence_kind = ("subtitle (OCR of bitmap track, sampled windows)" if bitmap_subs
+                             else "subtitle (full post-intro dialogue)")
+            used_subtitles += 1
+            if verbose:
+                src = "OCR" if bitmap_subs else "full"
+                print(f"[EVID ] subtitle {src} ({len(subtitle_full)} chars)")
 
         def clamp_clip_start(requested_start: float, duration_seconds: float) -> Optional[float]:
             latest_start = max(0.0, dur_s - duration_seconds - 1.0)
@@ -2623,7 +2818,8 @@ def main(argv=None):
             return _phase1_finalize(stage, result, e_text, e_kind)
 
         def attempt_season_match(e_text: str, e_kind: str,
-                                  tmdb_eps: List["TmdbEpisode"]
+                                  tmdb_eps: List["TmdbEpisode"],
+                                  stage: str = "MATCH",
                                   ) -> Tuple[bool, Optional[dict], str]:
             """Bug 152 rewrite: identify the episode by giving the LLM the
             full post-intro dialogue (or audio transcript) plus every TMDB
@@ -2644,7 +2840,7 @@ def main(argv=None):
                 raise
             except Exception as e:
                 errors += 1
-                print(f"[ERR  ] season-match LLM call failed: {e}")
+                print(f"[ERR  ] season-match LLM call failed ({stage}): {e}")
                 return False, None, "llm_error"
 
             is_ep = bool(result.get("is_episode"))
@@ -2656,9 +2852,9 @@ def main(argv=None):
             if verbose:
                 if is_ep and isinstance(ep_num, int) and ep_title:
                     mark = "✓" if conf >= args.min_confidence else "✗"
-                    print(f"[MATCH] -> S{season:02d}E{ep_num:02d} \"{ep_title}\" (conf={conf:.2f}) {mark}")
+                    print(f"[MATCH] {stage} -> S{season:02d}E{ep_num:02d} \"{ep_title}\" (conf={conf:.2f}) {mark}")
                 else:
-                    print(f"[MATCH] -> non-episode/unknown (conf={conf:.2f}) ✗")
+                    print(f"[MATCH] {stage} -> non-episode/unknown (conf={conf:.2f}) ✗")
                 if summary:
                     print(f"       summary: {one_line(summary, 200)}")
                 notes = one_line(result.get("notes", ""), 160)
@@ -2688,7 +2884,7 @@ def main(argv=None):
             except OSError:
                 pass
 
-            return _phase1_finalize("MATCH", result, e_text, e_kind)
+            return _phase1_finalize(stage, result, e_text, e_kind)
 
         def attempt_llm_subtitle_vote(windows: List[Tuple[str, str]]
                                        ) -> Tuple[bool, Optional[dict], str]:
@@ -2879,6 +3075,18 @@ def main(argv=None):
         if not folder_parse_failed and show and season:
             tmdb_eps_for_match = _get_tmdb_eps(show, season)
 
+        def attempt_identify(stage: str, e_text: str, e_kind: str
+                             ) -> Tuple[bool, Optional[dict], str]:
+            """Identify with the best method available for this file. Season-match
+            (pick from the season's TMDB synopses) whenever show + season + the
+            episode list are known; the legacy free-guess prompt only for blind
+            mode or when TMDB has no episode list. Every retry stage (conflict,
+            subtitle+audio, multi-clip, deep clip) goes through here, so a retry
+            with more evidence never falls back to a weaker prompt."""
+            if tmdb_eps_for_match and not folder_parse_failed:
+                return attempt_season_match(e_text, e_kind, tmdb_eps_for_match, stage=stage)
+            return attempt_llm_with_evidence(stage, e_text, e_kind)
+
         # Try the cached file summary first — same-file re-runs skip the LLM
         # entirely. Cache invalidation is size + mtime.
         cached_entry = None
@@ -2939,7 +3147,7 @@ def main(argv=None):
             if audio_tx:
                 used_audio_primary += 1
                 conflict_kind = f"audio transcript (Whisper, conflict-retry {PRIMARY_AUDIO_SECONDS:.0f}s @ {audio_start:.0f}s)"
-                renamed_ok, first_result, fail_code = attempt_llm_with_evidence("CONFLICT-AUDIO", audio_tx, conflict_kind)
+                renamed_ok, first_result, fail_code = attempt_identify("CONFLICT-AUDIO", audio_tx, conflict_kind)
                 if renamed_ok:
                     print("[QUEUE] held for folder reconciliation (after conflict audio retry)")
                     continue
@@ -2971,7 +3179,7 @@ def main(argv=None):
                     f"subtitle excerpt + audio transcript "
                     f"(Whisper, {PRIMARY_AUDIO_SECONDS:.0f}s @ {primary_label:.0f}s)"
                 )
-                renamed_ok2, second_result, fail_code2 = attempt_llm_with_evidence(
+                renamed_ok2, second_result, fail_code2 = attempt_identify(
                     "SUBTITLE+AUDIO", combined_ev, combined_kind
                 )
                 if renamed_ok2:
@@ -3010,7 +3218,7 @@ def main(argv=None):
                 )
                 if verbose:
                     print("[EVID ] combined audio transcripts (A+B)")
-                renamed_ok2, second_result, fail_code2 = attempt_llm_with_evidence(
+                renamed_ok2, second_result, fail_code2 = attempt_identify(
                     "FALLBACK",
                     combined_evidence,
                     combined_kind
@@ -3045,17 +3253,14 @@ def main(argv=None):
                     f"audio transcript (Whisper, {fallback_seconds:.0f}s @ "
                     f"{deep_actual_start:.0f}s)"
                 )
-                renamed_ok2, second_result, fail_code2 = attempt_llm_with_evidence(
+                renamed_ok2, second_result, fail_code2 = attempt_identify(
                     "DEEP",
                     audio_transcript_fallback,
                     fb_kind
                 )
                 if renamed_ok2:
-                    print("[DONE ] renamed (after deep fallback)")
-                    if args.dry_run:
-                        dryrun += 1
-                    else:
-                        renamed += 1
+                    # Only queued here; _flush_folder does the rename and counts it.
+                    print("[QUEUE] held for folder reconciliation (after deep fallback)")
                     continue
 
                 if second_result is not None:
@@ -3063,6 +3268,11 @@ def main(argv=None):
                     fail_code = fail_code2
 
         if fail_code in ("llm_error", "verify_error"):
+            # Transient API failure, not a verdict about the file: leave it in
+            # place (no Extras) so the next run tries again.
+            print(f"[SKIP ] {fail_code}: left in place for the next run")
+            skipped_files.append({"file": mkv.name,
+                                  "reason": f"{fail_code} (left in place, retried next run)"})
             continue
 
         # Queue blind-mode skips for the end-of-run retry pass — later files in
@@ -3239,6 +3449,12 @@ def main(argv=None):
                 continue
             episode_claims[claim_key] = mkv
 
+            _retry_ep_obj = next((x for x in (_get_tmdb_eps(show, season) or [])
+                                  if x.episode_number == final_ep_num), None)
+            if not _resolve_library_duplicate({"mkv": mkv, "dur_m": dur_m}, show, season,
+                                              final_ep_num, final_title, _retry_ep_obj):
+                continue
+
             ok = rename_and_move(mkv, show, season, final_ep_num, final_title, args.dry_run, dest_root)
             if not ok:
                 print("[SKIP ] retry: target exists / rename not performed")
@@ -3377,6 +3593,11 @@ def main(argv=None):
 
         for rec in _RENAME_LOG:
             _add_result(rec.get("folder"), rec.get("src"), rec)
+        for rec in duplicate_log:
+            if rec["kept"] == "library copy":
+                _add_result(rec.get("folder"), rec.get("src"),
+                            {"src": rec["src"], "folder": rec["folder"], "decision": "duplicate",
+                             "episode": rec["episode"], "reason": rec["reason"]})
         for mkv_path, show_name, season_num in extras_queue:
             _add_result(mkv_path.parent.name, mkv_path.name,
                         {"src": mkv_path.name, "folder": mkv_path.parent.name,
@@ -3397,6 +3618,9 @@ def main(argv=None):
             "renamed_episodes": renamed_episodes,
             "skipped_files": skipped_files,
             "extras_moved": extras_moved,
+            "duplicates": [{k: v for k, v in d.items() if k not in ("src", "folder")}
+                           for d in duplicate_log],
+            "duplicates_dir": str(duplicates_root) if duplicates_root else None,
             "results": results,
         }
         try:
