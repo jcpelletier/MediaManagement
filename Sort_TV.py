@@ -2334,11 +2334,18 @@ def main(argv=None):
             winner = group[0]
             winners.append(winner)
             for loser in group[1:]:
+                where = "routing to Extras" if dest_root is not None else "left in place"
                 print(f"[DUP   ] {loser['mkv'].name} also claimed "
                       f"S{season:02d}E{ep_num:02d} (conf={float(loser.get('confidence', 0.0)):.2f}) "
                       f"— losing to {winner['mkv'].name} "
-                      f"(conf={float(winner.get('confidence', 0.0)):.2f}), routing to Extras")
-                extras_queue.append((loser["mkv"], show, season))
+                      f"(conf={float(winner.get('confidence', 0.0)):.2f}), {where}")
+                if dest_root is not None:
+                    extras_queue.append((loser["mkv"], show, season))
+                else:
+                    # In-place mode (no --dest) has no library to hold Extras.
+                    skipped_files.append({"file": loser["mkv"].name,
+                                          "reason": f"duplicate of {winner['mkv'].name} "
+                                                    f"for S{season:02d}E{ep_num:02d} (left in place)"})
                 claim = (show.lower(), season, ep_num)
                 # Only clear the claim if it was held by the loser; the
                 # winner will re-claim it below via _do_rename.
@@ -3513,7 +3520,7 @@ def main(argv=None):
     print(f"  target exists/other:              {skipped_target_exists}")
 
     # Move unidentified files to Extras folders in the destination library.
-    if extras_queue:
+    if extras_queue and dest_root is not None:
         from collections import defaultdict
 
         def _next_extra_number(extras_dir: Path) -> int:

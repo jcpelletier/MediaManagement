@@ -261,8 +261,12 @@ def test_cross_folder_shared_claim_goes_through_library_duplicate_check(tmp_path
     a, b = "disc1_t01.mkv", "disc2_t01.mkv"
     episodes, extras, aside = _run(
         tmp_path, monkeypatch, {"SHOW_D1": [a], "SHOW_D2": [b]}, {a: 3, b: 3}, {})
-    assert episodes == {"Show - S01E03 - Title 3.mkv": a}
-    assert aside == [b] and extras == []
+    # Equal-quality copies: whichever folder is scanned first stays (scan order
+    # is filesystem-dependent), the other goes to Duplicates, none to Extras.
+    assert list(episodes) == ["Show - S01E03 - Title 3.mkv"]
+    kept = episodes["Show - S01E03 - Title 3.mkv"]
+    assert sorted([kept] + aside) == [a, b]
+    assert extras == []
 
 
 def test_play_all_piece_loses_tie_to_disc_title():
@@ -274,3 +278,28 @@ def test_play_all_piece_loses_tie_to_disc_title():
     # ...but a piece that fits still beats a title whose length does not.
     short = {"mkv": Path("D1_t09.mkv"), "dur_m": 12.0, "confidence": 0.99}
     assert sorted([short, piece], key=lambda e: dup_claim_rank(e, 7, eps))[0] is piece
+
+
+def test_shared_claim_without_dest_renames_winner_and_leaves_loser(tmp_path, monkeypatch):
+    # PR #31 review: in-place mode (no --dest) queued the loser for Extras and
+    # the Extras handler crashed building a path from dest_root=None.
+    seg, title = "BSG B1_t04_seg02.mkv", "D1_t02.mkv"
+    folder = tmp_path / "Processed" / "BSG_D1"
+    folder.mkdir(parents=True)
+    (folder / "sort_hints.json").write_text(json.dumps({"show": "Show", "season": 1}))
+    for n in (seg, title):
+        (folder / n).write_text(n)
+    _MapLLM.answers, _MapLLM.calls = {seg: 5, title: 5}, {}
+    monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
+    monkeypatch.setattr(Sort_TV, "DeepSeekClient", _MapLLM)
+    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds", lambda p: 22.0 * 60)
+    monkeypatch.setattr(Sort_TV, "ffprobe_video_height", lambda p: 480)
+    monkeypatch.setattr(Sort_TV, "ffprobe_subtitle_streams", lambda p: [])
+    monkeypatch.setattr(Sort_TV, "extract_subtitle_full", lambda p: f"dialogue of {Path(p).name}")
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(tmp_path / "Processed"), "--no-audio-fallback",
+                  "--tmdb-api-key", "test", "--quiet", "--summary-json", str(summary)])
+    videos = {p.name: p.read_text() for p in folder.iterdir() if p.suffix == ".mkv"}
+    assert videos == {"Show - S01E05 - Title 5.mkv": title, seg: seg}
+    skipped = json.loads(summary.read_text())["skipped_files"]
+    assert any(s["file"] == seg and "duplicate of D1_t02.mkv" in s["reason"] for s in skipped)
