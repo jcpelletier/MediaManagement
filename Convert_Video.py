@@ -15,8 +15,8 @@ If --overwrite is used, existing .mp4 files are replaced and original .mkv files
 
 The MP4 cannot carry disc subtitles, so they survive only as the sidecar files
 Extract_Subs.py writes. With --overwrite, an MKV whose subtitle tracks do not
-all have a sidecar is left alone (not converted, not deleted) so no subtitles
-are lost; it is reported as "kept" and retried on the next run.
+all have a sidecar (or whose subtitle tracks ffprobe cannot read) is left
+alone (not converted, not deleted) so no subtitles are lost; it is reported as "kept" and retried on the next run.
 """
 
 import argparse

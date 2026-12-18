@@ -292,3 +292,38 @@ def test_one_bad_file_does_not_stop_the_run(monkeypatch, tmp_path, capsys):
     ES.main()
     assert seen == ["A.mkv", "B.mkv"]
     assert "ERROR: Operation not permitted" in capsys.readouterr().out
+
+
+# ─── a failed probe is "unknown", never "no subtitles" ──────────────────────
+
+class _Proc:
+    def __init__(self, rc, out):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+@pytest.mark.parametrize("rc,out", [(1, ""), (0, "not json"), (0, "[]")])
+def test_probe_failure_returns_none(monkeypatch, tmp_path, rc, out):
+    monkeypatch.setattr(ES.subprocess, "run", lambda cmd, **kw: _Proc(rc, out))
+    assert ES.probe_subtitle_streams("ffprobe", tmp_path / "a.mkv") is None
+
+
+def test_probe_with_no_subtitles_returns_empty_list(monkeypatch, tmp_path):
+    monkeypatch.setattr(ES.subprocess, "run", lambda cmd, **kw: _Proc(0, '{"streams": []}'))
+    assert ES.probe_subtitle_streams("ffprobe", tmp_path / "a.mkv") == []
+
+
+def test_failed_probe_keeps_the_mkv(monkeypatch, tmp_path):
+    monkeypatch.setattr(ES, "probe_subtitle_streams", lambda exe, p: None)
+    problems = ES.missing_sidecars("ffprobe", tmp_path / "Ep.mkv")
+    assert problems == ["could not read subtitle tracks (ffprobe failed)"]
+
+
+def test_mkv_without_subtitles_may_be_converted(monkeypatch, tmp_path):
+    monkeypatch.setattr(ES, "probe_subtitle_streams", lambda exe, p: [])
+    assert ES.missing_sidecars("ffprobe", tmp_path / "Ep.mkv") == []
+
+
+def test_extract_reports_failed_probe(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ES, "probe_subtitle_streams", lambda exe, p: None)
+    assert ES.extract_subs_from_file("ffmpeg", "ffprobe", tmp_path / "Ep.mkv", False) == (0, 0)
+    assert "could not read" in capsys.readouterr().out

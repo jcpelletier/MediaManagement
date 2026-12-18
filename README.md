@@ -206,7 +206,7 @@ Place a `sort_hints.json` file inside the source folder to override folder-name 
 Recursively re-encodes `.mkv` files to H.264/AAC using `ffmpeg` (GPU-accelerated via `h264_nvenc` when available).
 
 With `--overwrite` (delete the MKV after converting), an MKV whose subtitle tracks do not all
-have an `Extract_Subs.py` sidecar is kept unconverted and reported as `KEEP`, so no subtitles
+have an `Extract_Subs.py` sidecar (or whose subtitle tracks ffprobe cannot read) is kept unconverted and reported as `KEEP`, so no subtitles
 are lost.
 
 ```bash

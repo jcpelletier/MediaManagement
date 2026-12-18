@@ -78,8 +78,12 @@ def find_ffmpeg() -> tuple[str, str]:
     return ffmpeg, ffprobe
 
 
-def probe_subtitle_streams(ffprobe_exe: str, mkv_path: Path) -> list[dict]:
-    """Return subtitle stream list from ffprobe, or [] on error."""
+def probe_subtitle_streams(ffprobe_exe: str, mkv_path: Path) -> Optional[list[dict]]:
+    """
+    Subtitle streams from ffprobe: [] when the file has none, None when the
+    probe failed (unreadable output), so callers can tell "no subtitles"
+    from "unknown" and never delete an MKV on the strength of a failed probe.
+    """
     cmd = [
         ffprobe_exe,
         "-v", "quiet",
@@ -90,11 +94,12 @@ def probe_subtitle_streams(ffprobe_exe: str, mkv_path: Path) -> list[dict]:
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        return []
+        return None
     try:
-        return json.loads(result.stdout).get("streams", [])
-    except json.JSONDecodeError:
-        return []
+        streams = json.loads(result.stdout).get("streams", [])
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    return streams if isinstance(streams, list) else None
 
 
 # ─── naming ──────────────────────────────────────────────────────────────────
@@ -314,6 +319,9 @@ def extract_subs_from_file(
     Returns (extracted_count, skipped_count).
     """
     streams = probe_subtitle_streams(ffprobe_exe, mkv_path)
+    if streams is None:
+        print("  ERROR: ffprobe could not read this file's subtitle tracks.")
+        return 0, 0
     if not streams:
         print("  No subtitle tracks found.")
         return 0, 0
@@ -356,8 +364,12 @@ def missing_sidecars(ffprobe_exe: str, mkv_path: Path) -> list[str]:
     descriptions. Convert_Video uses this to keep an MKV (instead of deleting
     it) when deleting would lose subtitles.
     """
+    streams = probe_subtitle_streams(ffprobe_exe, mkv_path)
+    if streams is None:
+        # Unknown is not "no subtitles": keep the MKV rather than risk it.
+        return ["could not read subtitle tracks (ffprobe failed)"]
     problems = []
-    for e in plan_sidecars(mkv_path, probe_subtitle_streams(ffprobe_exe, mkv_path)):
+    for e in plan_sidecars(mkv_path, streams):
         if e["path"] is None:
             problems.append(f"{_label(e)}: unsupported codec")
         elif not e["path"].exists():
