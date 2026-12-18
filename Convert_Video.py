@@ -12,6 +12,11 @@ Windows-friendly, handles spaces/unicode paths, and skips files that already hav
 unless --overwrite is provided.
 
 If --overwrite is used, existing .mp4 files are replaced and original .mkv files are deleted after successful conversion.
+
+The MP4 cannot carry disc subtitles, so they survive only as the sidecar files
+Extract_Subs.py writes. With --overwrite, an MKV whose subtitle tracks do not
+all have a sidecar (or whose subtitle tracks ffprobe cannot read) is left
+alone (not converted, not deleted) so no subtitles are lost; it is reported as "kept" and retried on the next run.
 """
 
 import argparse
@@ -20,6 +25,8 @@ import sys
 from pathlib import Path
 import shutil
 import datetime
+
+from Extract_Subs import missing_sidecars
 
 def find_ffmpeg() -> str:
     """Return path to ffmpeg or raise if not found."""
@@ -109,11 +116,30 @@ def main():
 
     print(f"Found {len(mkv_files)} .mkv file(s) under {root}.")
 
+    ffprobe_exe = shutil.which("ffprobe")
+    if args.overwrite and not ffprobe_exe:
+        print("ERROR: ffprobe not found in PATH; it is needed to check subtitles "
+              "before deleting MKVs.")
+        sys.exit(3)
+
     failures = 0
+    kept = []
     for mkv in mkv_files:
+        if args.overwrite:
+            problems = missing_sidecars(ffprobe_exe, mkv)
+            if problems:
+                print(f"\nKEEP: {mkv} (converting would delete subtitles that were not extracted)")
+                for p in problems:
+                    print(f"  - {p}")
+                kept.append(mkv)
+                continue
         rc = convert_file(ffmpeg_exe, mkv, args.overwrite, args.dry_run)
         if rc != 0:
             failures += 1
+
+    if kept:
+        print(f"\nKept {len(kept)} MKV(s) unconverted because their subtitles are not all "
+              f"extracted. Run Extract_Subs.py on them first.")
 
     if failures:
         print(f"\nCompleted with {failures} failure(s).")
