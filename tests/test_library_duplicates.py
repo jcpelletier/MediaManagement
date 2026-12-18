@@ -14,7 +14,7 @@ import pytest
 
 import Sort_TV
 from Sort_TV import (EpisodeCopy, TmdbEpisode, episode_sidecars, find_library_episode_files,
-                     move_aside, pick_better_copy)
+                     has_subtitles, move_aside, pick_better_copy)
 
 
 # --- pick_better_copy -------------------------------------------------------
@@ -303,3 +303,99 @@ def test_shared_claim_without_dest_renames_winner_and_leaves_loser(tmp_path, mon
     assert videos == {"Show - S01E05 - Title 5.mkv": title, seg: seg}
     skipped = json.loads(summary.read_text())["skipped_files"]
     assert any(s["file"] == seg and "duplicate of D1_t02.mkv" in s["reason"] for s in skipped)
+
+
+
+# --- subtitles as the last tie-break ----------------------------------------
+# Heated Rivalry (Sort_Shows #234): the library MP4s had lost their DVD
+# subtitles; the re-ripped MKVs had six subtitle tracks each, yet every one went
+# to Duplicates with "no clear quality difference".
+
+def _s(dur, subs, height=480):
+    return EpisodeCopy(Path("x.mkv"), dur, height, subs)
+
+
+def test_rip_with_subtitles_replaces_library_copy_without():
+    which, reason = pick_better_copy(_s(49.5, True), _s(49.5, False), 50)
+    assert which == "new" and "new rip has subtitles" in reason
+
+
+def test_library_copy_with_subtitles_is_kept_over_rip_without():
+    which, reason = pick_better_copy(_s(49.5, False), _s(49.5, True), 50)
+    assert which == "old" and "library copy has subtitles" in reason
+
+
+def test_unknown_subtitles_decide_nothing():
+    for new, old in ((None, False), (True, None), (None, None)):
+        which, reason = pick_better_copy(_s(49.5, new), _s(49.5, old), 50)
+        assert which == "old" and "no clear quality difference" in reason
+
+
+def test_subtitles_never_beat_a_truncated_or_lower_resolution_rip():
+    # Truncated rip with subtitles vs complete library copy without.
+    which, _ = pick_better_copy(_s(29.0, True), _s(44.0, False), 44)
+    assert which == "old"
+    # DVD rip with subtitles vs Blu-ray library copy without.
+    which, reason = pick_better_copy(_s(44.0, True, 480), _s(44.0, False, 1080), 44)
+    assert which == "old" and "resolution" in reason
+    # A small length gap is still decided by length first.
+    which, reason = pick_better_copy(_s(40.0, True), _s(44.0, False), 44)
+    assert which == "old" and "runtime" in reason
+
+
+def test_has_subtitles_sees_sidecars_without_probing(tmp_path, monkeypatch):
+    video = tmp_path / "Show - S01E01 - Pilot.mp4"
+    video.write_text("v")
+    (tmp_path / "Show - S01E01 - Pilot.eng.forced.mks").write_text("s")
+
+    def no_probe(cmd):
+        raise AssertionError("a sidecar is enough")
+
+    monkeypatch.setattr(Sort_TV, "run_cmd", no_probe)
+    assert has_subtitles(video) is True
+
+
+@pytest.mark.parametrize("result,expected", [
+    ((0, "3\n4\n", ""), True),   # embedded tracks
+    ((0, "", ""), False),          # probe worked, none found
+    ((1, "", "bad file"), None),   # probe failed: unknown
+])
+def test_has_subtitles_probes_embedded_tracks(tmp_path, monkeypatch, result, expected):
+    video = tmp_path / "C1_t00.mkv"
+    video.write_text("v")
+    (tmp_path / "C1_t00-thumb.jpg").write_text("not a subtitle")
+    monkeypatch.setattr(Sort_TV, "run_cmd", lambda cmd: result)
+    assert has_subtitles(video) is expected
+
+
+def test_has_subtitles_without_ffprobe_is_unknown(tmp_path, monkeypatch):
+    video = tmp_path / "a.mkv"
+    video.write_text("v")
+
+    def missing(cmd):
+        raise FileNotFoundError("ffprobe")
+
+    monkeypatch.setattr(Sort_TV, "run_cmd", missing)
+    assert has_subtitles(video) is None
+
+
+def test_rerip_with_subtitles_replaces_library_copy_that_lost_them(library, monkeypatch):
+    tmp_path, src, dest, season = library
+    # E02's library copy has no subtitles now; the new rips all have tracks.
+    (season / "Show - S01E02 - Title 2.en.srt").unlink()
+    monkeypatch.setattr(Sort_TV, "has_subtitles",
+                        lambda p: p.suffix == ".mkv" or any(
+                            q.suffix == ".srt" for q in p.parent.glob(p.stem + ".*")))
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(tmp_path / "Processed"), "--dest", str(dest),
+                  "--no-audio-fallback", "--tmdb-api-key", "test", "--quiet",
+                  "--summary-json", str(summary)])
+
+    names = sorted(p.name for p in season.iterdir())
+    assert names == ["Show - S01E01 - Title 1.mkv", "Show - S01E02 - Title 2.mkv",
+                     "Show - S01E03 - Title 3.mkv"]
+    aside = tmp_path / "Media" / "Duplicates" / "Shows" / "Show" / "Season 01"
+    assert sorted(p.name for p in aside.iterdir()) == ["Show - S01E02 - Title 2.mp4",
+                                                       "Show - S01E03 - Title 3.mp4"]
+    reasons = {d["episode"]: d["reason"] for d in json.loads(summary.read_text())["duplicates"]}
+    assert reasons["Show - S01E02 - Title 2"] == "only the new rip has subtitles"

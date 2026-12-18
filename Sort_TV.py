@@ -1504,6 +1504,9 @@ class EpisodeCopy:
     path: Path
     dur_m: Optional[float]
     height: Optional[int]   # video height in pixels (480 DVD, 1080 Blu-ray)
+    # Usable subtitles: embedded tracks or sidecar files. None = unknown
+    # (probe failed), which never decides anything.
+    has_subs: Optional[bool] = None
 
 
 # Resolutions closer than this are the same source class (NTSC 480 vs PAL 576).
@@ -1520,8 +1523,10 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
     gap (over 5 min or 15%) goes to the copy closer to the TMDB runtime, or the
     longer one when TMDB has no runtime; a clearly higher resolution wins
     (Blu-ray over DVD); a smaller but clear length gap (over 2 min or 5%) is
-    decided by length as above. Anything else keeps the library copy,
-    so a re-rip of an episode you already have causes no churn. File size is
+    decided by length as above; then a copy with subtitles beats one with none
+    (a re-rip of a disc whose library copy lost its subtitles, e.g. Heated
+    Rivalry before DVD subtitles were extracted). Anything else keeps the
+    library copy, so a re-rip of an episode you already have causes no churn. File size is
     deliberately not used: a raw MPEG-2 rip is always bigger than the library's
     h264 re-encode of the same disc."""
     new_fit = not _runtime_disagrees(canon_runtime, new.dur_m)
@@ -1559,6 +1564,11 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
         if diff > max(2.0, 0.05 * max(new.dur_m, old.dur_m)):
             return _by_length(new.dur_m, old.dur_m)
 
+    # Last tie-break, so it never overrides runtime, truncation or resolution.
+    if new.has_subs is not None and old.has_subs is not None and new.has_subs != old.has_subs:
+        which = "new" if new.has_subs else "old"
+        return which, (f"only the {'new rip' if new.has_subs else 'library copy'} has subtitles")
+
     return "old", "no clear quality difference; keeping the library copy"
 
 
@@ -1583,6 +1593,28 @@ def episode_sidecars(video: Path) -> List[Path]:
         return [video]
     return sorted(p for p in siblings if p.is_file()
                   and (p == video or p.name.startswith(stem + ".") or p.name.startswith(stem + "-")))
+
+
+SUBTITLE_SIDECAR_EXTS = {".srt", ".sup", ".mks", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi"}
+
+
+def has_subtitles(video: Path) -> Optional[bool]:
+    """True when a copy of an episode has subtitles a viewer can use: sidecar
+    files next to it (what Extract_Subs.py leaves beside library MP4s) or
+    embedded subtitle tracks (a fresh MKV rip). None when ffprobe fails and
+    there are no sidecars, so an unreadable file is never judged as having
+    none."""
+    if any(p != video and p.suffix.lower() in SUBTITLE_SIDECAR_EXTS
+           for p in episode_sidecars(video)):
+        return True
+    try:
+        rc, out, _ = run_cmd(["ffprobe", "-v", "error", "-select_streams", "s",
+                              "-show_entries", "stream=index", "-of", "csv=p=0", str(video)])
+    except OSError:  # ffprobe missing
+        return None
+    if rc != 0:
+        return None
+    return bool(out.strip())
 
 
 def move_aside(files: List[Path], target_dir: Path) -> List[Path]:
@@ -2232,14 +2264,16 @@ def main(argv=None):
             return True
 
         canon_rt = ep_obj.runtime if ep_obj else None
-        new_copy = EpisodeCopy(entry["mkv"], entry.get("dur_m"), ffprobe_video_height(entry["mkv"]))
+        new_copy = EpisodeCopy(entry["mkv"], entry.get("dur_m"), ffprobe_video_height(entry["mkv"]),
+                               has_subtitles(entry["mkv"]))
         label = f"{sanitize_filename(show)} - S{season:02d}E{ep_num:02d} - {sanitize_filename(title)}"
         aside_dir = duplicates_root / show_dir / f"Season {season:02d}"
 
         verdicts = []
         for old in existing:
             ds = ffprobe_duration_seconds(old)
-            old_copy = EpisodeCopy(old, ds / 60.0 if ds else None, ffprobe_video_height(old))
+            old_copy = EpisodeCopy(old, ds / 60.0 if ds else None, ffprobe_video_height(old),
+                                   has_subtitles(old))
             verdicts.append((old, *pick_better_copy(new_copy, old_copy, canon_rt)))
 
         losing = [(old, why) for old, which, why in verdicts if which == "old"]
