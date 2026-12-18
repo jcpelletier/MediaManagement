@@ -178,6 +178,8 @@ python Sort_TV.py --root /mnt/media/Video/Processed [flags]
 6. Single constrained-choice LLM call: the full dialogue plus every episode's TMDB synopsis for the season are sent together. DeepSeek picks the episode whose synopsis best matches the specific plot beats, named characters, and events — not just the show's recurring tone — and returns `episode_number`, `episode_title`, a 2–3 sentence factual summary, and a confidence score. TMDB verifies/corrects the title.
 7. Per-file summary cached in `sort_hints.json` (`file_summaries` block, keyed by filename + size + mtime). Subsequent runs on the same file skip the LLM call entirely.
 8. Duplicate-claim resolution: when two files claim the same episode, the higher-confidence file keeps the rename and the other goes to `Extras/`.
+9. Re-rips are recognised by length: before the runtime band and the LLM, a file whose length matches exactly one library episode of the season (within 0.1 s; a re-rip of the same disc matches to the millisecond) is taken to be that episode. Multi-episode files and `Extras/` are not considered; two matching episodes means no match.
+10. Library duplicates: when the episode is already in the library, the better copy stays and the other moves to `Duplicates/Shows/...` (nothing is deleted). In order: fits the TMDB runtime, no truncation-sized length gap, higher resolution, closer length, then subtitles (a copy with subtitle tracks or sidecars beats one with none, so a re-rip replaces a library copy that lost its subtitles). Anything else keeps the library copy.
 
 **Auto-written hints + sibling disc inheritance**
 

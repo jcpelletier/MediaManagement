@@ -14,7 +14,8 @@ import pytest
 
 import Sort_TV
 from Sort_TV import (EpisodeCopy, TmdbEpisode, episode_sidecars, find_library_episode_files,
-                     move_aside, pick_better_copy)
+                     has_subtitles, match_library_episode_by_length, move_aside,
+                     pick_better_copy, title_from_library_name)
 
 
 # --- pick_better_copy -------------------------------------------------------
@@ -156,11 +157,14 @@ def library(tmp_path, monkeypatch):
     (season / "Show - S01E02 - Title 2.en.srt").write_text("subs 2")
     (season / "Show - S01E03 - Title 3.mp4").write_text("lib 3")
 
-    durations = {"d1_e1.mkv": 22.0, "d1_e2.mkv": 22.1, "d1_e3.mkv": 22.0,
+    # Lengths are distinct to the second: no rip is a same-disc re-rip of a
+    # library file, so the library length match stays out of these tests.
+    durations = {"d1_e1.mkv": 21.5, "d1_e2.mkv": 22.1, "d1_e3.mkv": 21.9,
                  "Show - S01E02 - Title 2.mp4": 22.0, "Show - S01E03 - Title 3.mp4": 11.0}
     monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
     monkeypatch.setattr(Sort_TV, "DeepSeekClient", _FakeLLM)
-    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds", lambda p: durations[Path(p).name] * 60)
+    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds",
+                        lambda p: durations[Path(p).name] * 60 if Path(p).name in durations else None)
     monkeypatch.setattr(Sort_TV, "ffprobe_video_height", lambda p: 480)
     monkeypatch.setattr(Sort_TV, "ffprobe_subtitle_streams", lambda p: [])
     monkeypatch.setattr(Sort_TV, "extract_subtitle_full", lambda p: f"dialogue of {Path(p).name}")
@@ -303,3 +307,212 @@ def test_shared_claim_without_dest_renames_winner_and_leaves_loser(tmp_path, mon
     assert videos == {"Show - S01E05 - Title 5.mkv": title, seg: seg}
     skipped = json.loads(summary.read_text())["skipped_files"]
     assert any(s["file"] == seg and "duplicate of D1_t02.mkv" in s["reason"] for s in skipped)
+
+
+
+# --- subtitles as the last tie-break ----------------------------------------
+# Heated Rivalry (Sort_Shows #234): the library MP4s had lost their DVD
+# subtitles; the re-ripped MKVs had six subtitle tracks each, yet every one went
+# to Duplicates with "no clear quality difference".
+
+def _s(dur, subs, height=480):
+    return EpisodeCopy(Path("x.mkv"), dur, height, subs)
+
+
+def test_rip_with_subtitles_replaces_library_copy_without():
+    which, reason = pick_better_copy(_s(49.5, True), _s(49.5, False), 50)
+    assert which == "new" and "new rip has subtitles" in reason
+
+
+def test_library_copy_with_subtitles_is_kept_over_rip_without():
+    which, reason = pick_better_copy(_s(49.5, False), _s(49.5, True), 50)
+    assert which == "old" and "library copy has subtitles" in reason
+
+
+def test_unknown_subtitles_decide_nothing():
+    for new, old in ((None, False), (True, None), (None, None)):
+        which, reason = pick_better_copy(_s(49.5, new), _s(49.5, old), 50)
+        assert which == "old" and "no clear quality difference" in reason
+
+
+def test_subtitles_never_beat_a_truncated_or_lower_resolution_rip():
+    # Truncated rip with subtitles vs complete library copy without.
+    which, _ = pick_better_copy(_s(29.0, True), _s(44.0, False), 44)
+    assert which == "old"
+    # DVD rip with subtitles vs Blu-ray library copy without.
+    which, reason = pick_better_copy(_s(44.0, True, 480), _s(44.0, False, 1080), 44)
+    assert which == "old" and "resolution" in reason
+    # A small length gap is still decided by length first.
+    which, reason = pick_better_copy(_s(40.0, True), _s(44.0, False), 44)
+    assert which == "old" and "runtime" in reason
+
+
+def test_has_subtitles_sees_sidecars_without_probing(tmp_path, monkeypatch):
+    video = tmp_path / "Show - S01E01 - Pilot.mp4"
+    video.write_text("v")
+    (tmp_path / "Show - S01E01 - Pilot.eng.forced.mks").write_text("s")
+
+    def no_probe(cmd):
+        raise AssertionError("a sidecar is enough")
+
+    monkeypatch.setattr(Sort_TV, "run_cmd", no_probe)
+    assert has_subtitles(video) is True
+
+
+@pytest.mark.parametrize("result,expected", [
+    ((0, "3\n4\n", ""), True),   # embedded tracks
+    ((0, "", ""), False),          # probe worked, none found
+    ((1, "", "bad file"), None),   # probe failed: unknown
+])
+def test_has_subtitles_probes_embedded_tracks(tmp_path, monkeypatch, result, expected):
+    video = tmp_path / "C1_t00.mkv"
+    video.write_text("v")
+    (tmp_path / "C1_t00-thumb.jpg").write_text("not a subtitle")
+    monkeypatch.setattr(Sort_TV, "run_cmd", lambda cmd: result)
+    assert has_subtitles(video) is expected
+
+
+def test_has_subtitles_without_ffprobe_is_unknown(tmp_path, monkeypatch):
+    video = tmp_path / "a.mkv"
+    video.write_text("v")
+
+    def missing(cmd):
+        raise FileNotFoundError("ffprobe")
+
+    monkeypatch.setattr(Sort_TV, "run_cmd", missing)
+    assert has_subtitles(video) is None
+
+
+def test_rerip_with_subtitles_replaces_library_copy_that_lost_them(library, monkeypatch):
+    tmp_path, src, dest, season = library
+    # E02's library copy has no subtitles now; the new rips all have tracks.
+    (season / "Show - S01E02 - Title 2.en.srt").unlink()
+    monkeypatch.setattr(Sort_TV, "has_subtitles",
+                        lambda p: p.suffix == ".mkv" or any(
+                            q.suffix == ".srt" for q in p.parent.glob(p.stem + ".*")))
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(tmp_path / "Processed"), "--dest", str(dest),
+                  "--no-audio-fallback", "--tmdb-api-key", "test", "--quiet",
+                  "--summary-json", str(summary)])
+
+    names = sorted(p.name for p in season.iterdir())
+    assert names == ["Show - S01E01 - Title 1.mkv", "Show - S01E02 - Title 2.mkv",
+                     "Show - S01E03 - Title 3.mkv"]
+    aside = tmp_path / "Media" / "Duplicates" / "Shows" / "Show" / "Season 01"
+    assert sorted(p.name for p in aside.iterdir()) == ["Show - S01E02 - Title 2.mp4",
+                                                       "Show - S01E03 - Title 3.mp4"]
+    reasons = {d["episode"]: d["reason"] for d in json.loads(summary.read_text())["duplicates"]}
+    assert reasons["Show - S01E02 - Title 2"] == "only the new rip has subtitles"
+
+
+
+# --- re-rip recognised by its exact length in the library -------------------
+# Sort_Shows #234: the Heated Rivalry E02 rip was read as E05 by the LLM, and
+# E04 was skipped at 0.74 confidence. Both were within 1 ms of their library
+# episode's length (2616.68 s, 2605.64 s).
+
+def _season(tmp_path, files):
+    season = tmp_path / "Season 01"
+    season.mkdir()
+    for name in files:
+        (season / name).write_text(name)
+    return season
+
+
+HR_LIBRARY = {
+    "HEATED RIVALRY - S01E01 - Rookies.mp4": 2970.901267,
+    "HEATED RIVALRY - S01E02 - Olympians.mp4": 2616.681,
+    "HEATED RIVALRY - S01E04 - Rose.mp4": 2605.636367,
+    "HEATED RIVALRY - S01E05 - I'll Believe in Anything.mp4": 3336.066067,
+}
+
+
+def test_rerip_matches_its_library_episode(tmp_path):
+    season = _season(tmp_path, HR_LIBRARY)
+    dur = lambda p: HR_LIBRARY.get(p.name)
+    ep, f = match_library_episode_by_length(season, 1, 2616.680, dur)
+    assert ep == 2 and f.name.endswith("Olympians.mp4")
+    ep, _ = match_library_episode_by_length(season, 1, 2605.636, dur)
+    assert ep == 4
+
+
+def test_no_match_beyond_tolerance_or_without_library(tmp_path):
+    season = _season(tmp_path, HR_LIBRARY)
+    dur = lambda p: HR_LIBRARY.get(p.name)
+    assert match_library_episode_by_length(season, 1, 2616.9, dur) is None
+    assert match_library_episode_by_length(tmp_path / "missing", 1, 2616.68, dur) is None
+
+
+def test_two_episodes_with_that_length_is_no_match(tmp_path):
+    lib = {"Show - S01E01 - A.mp4": 1320.00, "Show - S01E02 - B.mp4": 1320.05}
+    season = _season(tmp_path, lib)
+    assert match_library_episode_by_length(season, 1, 1320.02, lambda p: lib.get(p.name)) is None
+
+
+def test_two_copies_of_one_episode_still_match(tmp_path):
+    lib = {"Show - S01E03 - C.mp4": 1500.0, "Show - S01E03 - C.mkv": 1500.01}
+    season = _season(tmp_path, lib)
+    ep, _ = match_library_episode_by_length(season, 1, 1500.0, lambda p: lib.get(p.name))
+    assert ep == 3
+
+
+def test_multi_episode_files_extras_and_other_seasons_are_ignored(tmp_path):
+    lib = {"Show - S01E01-E02 - Pilot.mp4": 2640.0, "Show - S01E01E02 - Pilot.mkv": 2640.0,
+           "Show - S02E01 - Next.mp4": 2640.0, "notes.txt": 2640.0}
+    season = _season(tmp_path, lib)
+    (season / "Extras").mkdir()
+    (season / "Extras" / "Show - S01E05 - Bonus.mp4").write_text("x")
+    dur = lambda p: 2640.0
+    assert match_library_episode_by_length(season, 1, 2640.0, dur) is None
+
+
+def test_title_from_library_name():
+    assert title_from_library_name(Path("HEATED RIVALRY - S01E04 - Rose.mp4")) == "Rose"
+    assert title_from_library_name(
+        Path("HEATED RIVALRY - S01E05 - I'll Believe in Anything.mp4")) == "I'll Believe in Anything"
+    assert title_from_library_name(Path("Show S01E07.mp4")) == "Episode 7"
+
+
+def test_rerip_identified_by_length_even_when_llm_disagrees(tmp_path, monkeypatch):
+    """End to end: the LLM says E05 (and would skip E04), but each rip has the
+    exact length of its library episode, which has no subtitles. Both rips are
+    filed under the right episode and replace the subtitle-less copies."""
+    processed = tmp_path / "Processed" / "SHOW_S1_D1"
+    dest = tmp_path / "Media" / "Shows"
+    season = dest / "Show" / "Season 01"
+    processed.mkdir(parents=True)
+    season.mkdir(parents=True)
+    (processed / "sort_hints.json").write_text(json.dumps({"show": "Show", "season": 1}))
+    for name in ("C1_t01.mkv", "C1_t00.mkv"):
+        (processed / name).write_text(name)
+    (season / "Show - S01E02 - Title 2.mp4").write_text("lib 2")
+    (season / "Show - S01E04 - Title 4.mp4").write_text("lib 4")
+    (season / "Show - S01E05 - Title 5.mp4").write_text("lib 5")
+    seconds = {"C1_t01.mkv": 1310.001, "Show - S01E02 - Title 2.mp4": 1310.0,
+               "C1_t00.mkv": 1290.4, "Show - S01E04 - Title 4.mp4": 1290.42,
+               "Show - S01E05 - Title 5.mp4": 1350.0}
+
+    class WrongLLM:
+        def __init__(self, *a, **k):
+            pass
+
+        def parse(self, *, system, user, schema, **k):
+            raise AssertionError("a library length match needs no LLM call")
+
+    monkeypatch.setattr(Sort_TV, "TmdbClient", _FakeTmdb)
+    monkeypatch.setattr(Sort_TV, "DeepSeekClient", WrongLLM)
+    monkeypatch.setattr(Sort_TV, "ffprobe_duration_seconds", lambda p: seconds.get(Path(p).name))
+    monkeypatch.setattr(Sort_TV, "ffprobe_video_height", lambda p: 480)
+    monkeypatch.setattr(Sort_TV, "ffprobe_subtitle_streams", lambda p: [])
+    monkeypatch.setattr(Sort_TV, "has_subtitles", lambda p: p.suffix == ".mkv")
+    summary = tmp_path / "summary.json"
+    Sort_TV.main(["--root", str(tmp_path / "Processed"), "--dest", str(dest), "--no-audio-fallback",
+                  "--tmdb-api-key", "test", "--quiet", "--summary-json", str(summary)])
+
+    episodes = {p.name: p.read_text() for p in season.iterdir() if p.is_file()}
+    assert episodes == {"Show - S01E02 - Title 2.mkv": "C1_t01.mkv",
+                        "Show - S01E04 - Title 4.mkv": "C1_t00.mkv",
+                        "Show - S01E05 - Title 5.mp4": "lib 5"}
+    aside = tmp_path / "Media" / "Duplicates" / "Shows" / "Show" / "Season 01"
+    assert sorted(p.name for p in aside.iterdir()) == ["Show - S01E02 - Title 2.mp4",
+                                                       "Show - S01E04 - Title 4.mp4"]
