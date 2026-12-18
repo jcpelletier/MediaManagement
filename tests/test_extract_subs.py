@@ -395,3 +395,14 @@ def test_line_count_reads_plain_and_language_suffixed_tags():
     assert ES.line_count({"tags": {"NUMBER_OF_FRAMES-eng": "34"}}) == 34
     assert ES.line_count({"tags": {"NUMBER_OF_FRAMES-eng": "n/a"}}) is None
     assert ES.line_count({"tags": {}}) is None
+
+
+def test_short_track_cutoff_covers_every_heated_rivalry_episode(tmp_path):
+    # (main, short) line counts per language from all six rips; E02 French
+    # (197 of 750, 26%) is the largest share seen.
+    pairs = [(784, 83), (790, 94), (587, 78), (688, 120), (750, 197), (523, 123),
+             (1004, 17), (981, 126), (1140, 182), (839, 137), (877, 4), (946, 7), (689, 5)]
+    for main, short in pairs:
+        streams = [_counted(1, "dvd_subtitle", "fre", main), _counted(2, "dvd_subtitle", "fre", short)]
+        forced = [e["forced"] for e in ES.plan_sidecars(tmp_path / "Ep.mkv", streams)]
+        assert forced == [False, True], (main, short)

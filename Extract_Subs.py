@@ -137,8 +137,12 @@ def is_forced_track(stream: dict) -> bool:
 
 
 # Short-track rule (case 3 above). A full dialogue track of an episode or film
-# has hundreds of lines; a forced-only track has a handful to a few dozen.
-SHORT_TRACK_RATIO = 0.25
+# has hundreds of lines; a forced-only track has a handful to a couple of
+# hundred. On the Heated Rivalry DVDs the translation tracks ran from 1% to 26%
+# of the main track, while two full tracks in one language (e.g. English and
+# English SDH) are within roughly 90-115% of each other; half sits well
+# between the two.
+SHORT_TRACK_RATIO = 0.5
 SHORT_TRACK_MIN_MAIN = 100   # main track must be this long for the rule to apply
 
 

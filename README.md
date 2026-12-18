@@ -229,7 +229,7 @@ python Extract_Subs.py /path/to/folder [--dry-run]
 | DVD VobSub / DVB | `Name.eng.mks` (lossless subtitle-only Matroska; keeps the DVD colour palette) |
 | Track flagged forced | `.forced` added, e.g. `Name.eng.forced.sup` |
 | Forced lines inside a normal DVD track | `Name.eng.forced.mks` (only the forced lines) |
-| Short unflagged track (at most 25% of the lines of the main track in that language and format) | `.forced` added, e.g. `Name.eng.forced.mks` |
+| Short unflagged track (at most half the lines of the main track in that language and format) | `.forced` added, e.g. `Name.eng.forced.mks` |
 
 Forced subtitles are the lines shown even with subtitles off (translations of foreign
 dialogue, signs). Jellyfin turns a sidecar on automatically only when its name contains
