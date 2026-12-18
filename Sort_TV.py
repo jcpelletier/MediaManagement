@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional, Tuple, Dict, List, Any
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 try:
@@ -1583,6 +1583,50 @@ def find_library_episode_files(season_dir: Path, season: int, ep: int) -> List[P
                   if p.is_file() and p.suffix.lower() in LIBRARY_VIDEO_EXTS and pat.search(p.name))
 
 
+# A re-rip of a disc already in the library has the same length as the library
+# episode it is: Heated Rivalry's re-ripped MKVs matched the library's converted
+# MP4s to within 1 ms. Different episodes are never that close.
+LIBRARY_LENGTH_TOLERANCE_S = 0.1
+
+
+def match_library_episode_by_length(
+    season_dir: Path, season: int, dur_s: float,
+    durations: Callable[[Path], Optional[float]],
+    tolerance_s: float = LIBRARY_LENGTH_TOLERANCE_S,
+) -> Optional[Tuple[int, Path]]:
+    """(episode number, library file) when exactly one episode in the library
+    season folder has this length; None when none or several do. Multi-episode
+    files (S01E01-E02) and Extras are not considered. `durations` gives a
+    file's length in seconds (cached by the caller)."""
+    if not season_dir.is_dir():
+        return None
+    ep_re = re.compile(rf"\bS{season:02d}E(\d{{2,3}})(?!\d)", re.IGNORECASE)
+    multi_re = re.compile(rf"\bS{season:02d}E\d{{2,3}}\s*(?:-\s*E?|E)\d", re.IGNORECASE)
+    hits: Dict[int, Path] = {}
+    for f in sorted(season_dir.iterdir()):
+        if not f.is_file() or f.suffix.lower() not in LIBRARY_VIDEO_EXTS:
+            continue
+        m = ep_re.search(f.name)
+        if not m or multi_re.search(f.name):
+            continue
+        d = durations(f)
+        if d is not None and abs(d - dur_s) <= tolerance_s:
+            hits.setdefault(int(m.group(1)), f)
+    if len(hits) != 1:
+        return None
+    (ep, f), = hits.items()
+    return ep, f
+
+
+def title_from_library_name(path: Path) -> str:
+    """'Show - S01E02 - Olympians.mp4' -> 'Olympians' (fallback 'Episode N')."""
+    m = re.search(r"S\d{2}E(\d{2,3})\s*-\s*(.+)$", path.stem, re.IGNORECASE)
+    if m and m.group(2).strip():
+        return m.group(2).strip()
+    m = re.search(r"S\d{2}E(\d{2,3})", path.stem, re.IGNORECASE)
+    return f"Episode {int(m.group(1))}" if m else path.stem
+
+
 def episode_sidecars(video: Path) -> List[Path]:
     """The video plus files that belong to it by name (subtitles such as
     '<stem>.en.srt', Jellyfin '<stem>.nfo' / '<stem>-thumb.jpg')."""
@@ -1982,6 +2026,13 @@ def main(argv=None):
     skipped_target_exists = 0
     skipped_verify_failed = 0
     renamed_opensubtitles = 0
+    renamed_library_length = 0
+    library_duration_cache: Dict[Path, Optional[float]] = {}
+
+    def _library_duration(path: Path) -> Optional[float]:
+        if path not in library_duration_cache:
+            library_duration_cache[path] = ffprobe_duration_seconds(path)
+        return library_duration_cache[path]
     skipped_conflict = 0
 
     # For summary notification
@@ -2526,6 +2577,35 @@ def main(argv=None):
             if dest_root and show and season:
                 extras_queue.append((mkv, show, season))
             continue
+
+        # Re-rip of a disc already in the library: the file has exactly the
+        # length of one library episode, which identifies it more reliably than
+        # the LLM (Sort_Shows #234 misread Heated Rivalry's E02 rip as E05 and
+        # skipped E04 at 0.74 confidence; both matched their library episode
+        # to within 1 ms). Checked before the runtime band so an episode the
+        # library already holds is never routed to Extras.
+        if dest_root and show and season and not folder_parse_failed:
+            _season_dir = (dest_root / resolve_show_dir_name(dest_root, sanitize_filename(show))
+                           / f"Season {season:02d}")
+            _lib = match_library_episode_by_length(_season_dir, season, dur_s, _library_duration)
+            if _lib:
+                ep_num, lib_file = _lib
+                _lib_ep_obj = next((x for x in (_get_tmdb_eps(show, season) or [])
+                                    if x.episode_number == ep_num), None)
+                ep_title = _lib_ep_obj.name if _lib_ep_obj else title_from_library_name(lib_file)
+                print(f"[LIBLEN] same length as {lib_file.name} ({dur_s:.2f}s): "
+                      f"re-rip of S{season:02d}E{ep_num:02d}")
+                if not _resolve_library_duplicate({"mkv": mkv, "dur_m": dur_m}, show, season,
+                                                  ep_num, ep_title, _lib_ep_obj):
+                    continue
+                if rename_and_move(mkv, show, season, ep_num, ep_title, args.dry_run, dest_root):
+                    print("[DONE ] renamed (library length match)")
+                    if args.dry_run:
+                        dryrun += 1
+                    else:
+                        renamed += 1
+                    renamed_library_length += 1
+                    continue
 
         # Early season-runtime-band filter: when we know the show/season and
         # TMDB tells us the episode runtime range, route out-of-band files
@@ -3541,6 +3621,7 @@ def main(argv=None):
     print(f"Errors:             {errors}")
     print(f"Evidence used: subtitles={used_subtitles} audio_primary={used_audio_primary} audio_fallback={used_audio_fallback}")
     print(f"Renamed (OpenSubtitles exact):      {renamed_opensubtitles}")
+    print(f"Renamed (library length match):     {renamed_library_length}")
     print(f"Skipped (TMDB verify failed):       {skipped_verify_failed}")
     print("Skipped:")
     print(f"  already named (SxxEyy):           {skipped_already_named}")
