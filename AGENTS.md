@@ -13,7 +13,7 @@ convert, and manage the media library on the server.
 | Script | Jenkins job | What it does |
 |---|---|---|
 | `Sort_Rips.py` | Process_Movies (midnight) | Moves staged video to library, TMDB identification |
-| `Extract_Subs.py` | Nightly_Convert (3am) | Extracts subtitles from MKV files |
+| `Extract_Subs.py` | Nightly_Convert (3am) | Extracts subtitles from MKV files as sidecars (DVD tracks to `.mks`, forced lines to `.forced`) |
 | `Convert_Video.py` | Nightly_Convert (3am) | Re-encodes to h264_nvenc |
 | `Sort_TV.py` | Process_Movies | TV episode sorting |
 | `Fetch_Subs.py` | Nightly_Convert | Fetches subtitle files |
@@ -35,6 +35,12 @@ has GPU passthrough specifically for this.
 
 **Media paths** — staging area is `/mnt/media/Video`; sorted library is under
 `/mnt/media/Media/` (Movies, Shows, Music subdirs). Do not hardcode other paths.
+
+**Subtitles before conversion**: `Convert_Video.py --overwrite` deletes the MKV, and the MP4
+cannot hold disc subtitles, so `Extract_Subs.py` sidecars are the only copy. Convert_Video
+keeps any MKV whose subtitle tracks lack a sidecar. ffprobe names DVD subtitles
+`dvd_subtitle` (not `dvdsub`); getting that wrong silently lost every DVD subtitle until
+Dec 2026.
 
 **Jenkins notification** — jobs call `jenkins-notify.sh` post-build for App Insights and
 Discord failure alerts. Do not remove or break this call.
