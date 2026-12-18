@@ -45,6 +45,14 @@ automatically only when it knows they are forced, which for a sidecar means
    are decoded with ffmpeg's `forced_subs_only` option; if one of them has
    forced pictures, those are written as `Name.{lang}.forced.mks`.
 
+3. A separate, unflagged track that holds only the translated lines. Some
+   discs (Heated Rivalry's DVDs) carry no forced marking at all: each
+   language simply has a full track plus a short one (eng 83 lines vs 784).
+   A track with at most SHORT_TRACK_RATIO of the lines of the biggest track
+   in the same language and format is treated as forced. The line counts
+   come from the statistics tags MakeMKV writes (NUMBER_OF_FRAMES), so this
+   costs no extra read; without those tags the rule is not applied.
+
 Each MKV is read once for all of its DVD/DVB work (lossless copies and the
 forced scan share one ffmpeg pass). Already-existing sidecar files are skipped.
 Safe to re-run.
@@ -128,6 +136,51 @@ def is_forced_track(stream: dict) -> bool:
     return "forced" in title.lower()
 
 
+# Short-track rule (case 3 above). A full dialogue track of an episode or film
+# has hundreds of lines; a forced-only track has a handful to a couple of
+# hundred. On the Heated Rivalry DVDs the translation tracks ran from 1% to 26%
+# of the main track, while two full tracks in one language (e.g. English and
+# English SDH) are within roughly 90-115% of each other; half sits well
+# between the two.
+SHORT_TRACK_RATIO = 0.5
+SHORT_TRACK_MIN_MAIN = 100   # main track must be this long for the rule to apply
+
+
+def line_count(stream: dict) -> Optional[int]:
+    """Subtitle lines in a track, from MakeMKV/mkvmerge statistics tags."""
+    for key, value in (stream.get("tags") or {}).items():
+        if key.upper().split("-")[0] == "NUMBER_OF_FRAMES":
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def short_forced_tracks(streams: list[dict]) -> dict[int, str]:
+    """
+    Stream index -> reason, for tracks that are forced-only by the short-track
+    rule: same language and sidecar format as a much longer track.
+    """
+    groups: dict[tuple, list[tuple[dict, int]]] = {}
+    for s in streams:
+        ext = sidecar_ext(s.get("codec_name") or "")
+        n = line_count(s)
+        if ext and n is not None:
+            groups.setdefault((stream_lang(s), ext), []).append((s, n))
+    out: dict[int, str] = {}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        main = max(n for _, n in members)
+        if main < SHORT_TRACK_MIN_MAIN:
+            continue
+        for s, n in members:
+            if 0 < n <= SHORT_TRACK_RATIO * main:
+                out[s.get("index")] = f"short track: {n} of {main} lines"
+    return out
+
+
 def plan_sidecars(mkv_path: Path, streams: list[dict]) -> list[dict]:
     """
     One entry per subtitle stream, in stream order:
@@ -138,10 +191,15 @@ def plan_sidecars(mkv_path: Path, streams: list[dict]) -> list[dict]:
     """
     counts: dict[tuple, int] = {}
     plan = []
+    short = short_forced_tracks(streams)
     for s in streams:
         codec = (s.get("codec_name") or "").lower()
         lang = stream_lang(s)
+        forced_note = ""
         forced = is_forced_track(s)
+        if not forced and s.get("index") in short:
+            forced = True
+            forced_note = short[s.get("index")]
         ext = sidecar_ext(codec)
         path = None
         if ext:
@@ -160,6 +218,7 @@ def plan_sidecars(mkv_path: Path, streams: list[dict]) -> list[dict]:
             "lang": lang,
             "title": (s.get("tags") or {}).get("title") or "",
             "forced": forced,
+            "forced_note": forced_note,
             "path": path,
         })
     return plan
@@ -196,6 +255,8 @@ def _label(e: dict) -> str:
         label += f" [{e['title']}]"
     if e["forced"]:
         label += " forced"
+        if e.get("forced_note"):
+            label += f" ({e['forced_note']})"
     return label
 
 

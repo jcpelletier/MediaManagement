@@ -327,3 +327,82 @@ def test_extract_reports_failed_probe(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(ES, "probe_subtitle_streams", lambda exe, p: None)
     assert ES.extract_subs_from_file("ffmpeg", "ffprobe", tmp_path / "Ep.mkv", False) == (0, 0)
     assert "could not read" in capsys.readouterr().out
+
+
+# ─── short unflagged track = forced (Heated Rivalry DVDs) ───────────────────
+
+def _counted(index, codec, lang, lines):
+    s = _stream(index, codec, lang)
+    s["tags"]["NUMBER_OF_FRAMES-eng"] = str(lines)
+    return s
+
+
+# Real line counts from the Heated Rivalry S01E01 rip (MakeMKV tags).
+HEATED_RIVALRY = [
+    _counted(6, "dvd_subtitle", "eng", 784),
+    _counted(7, "dvd_subtitle", "fre", 790),
+    _counted(8, "dvd_subtitle", "spa", 587),
+    _counted(9, "dvd_subtitle", "eng", 83),
+    _counted(10, "dvd_subtitle", "fre", 94),
+    _counted(11, "dvd_subtitle", "spa", 78),
+]
+
+
+def test_short_tracks_are_named_forced(tmp_path):
+    mkv = tmp_path / "Ep.mkv"
+    names = [e["path"].name for e in ES.plan_sidecars(mkv, HEATED_RIVALRY)]
+    assert names == ["Ep.eng.mks", "Ep.fre.mks", "Ep.spa.mks",
+                     "Ep.eng.forced.mks", "Ep.fre.forced.mks", "Ep.spa.forced.mks"]
+
+
+def test_short_track_reason_is_logged(tmp_path):
+    plan = ES.plan_sidecars(tmp_path / "Ep.mkv", HEATED_RIVALRY)
+    assert "short track: 83 of 784 lines" in ES._label(plan[3])
+
+
+def test_short_track_language_is_not_scanned_again(tmp_path):
+    mkv = tmp_path / "Ep.mkv"
+    assert ES.forced_scan_candidates(mkv, ES.plan_sidecars(mkv, HEATED_RIVALRY)) == {}
+
+
+def test_two_full_tracks_in_one_language_stay_normal(tmp_path):
+    # Outlander S6: English + English SDH, 830 and 935 lines.
+    streams = [_counted(3, "dvd_subtitle", "eng", 830), _counted(4, "dvd_subtitle", "eng", 935)]
+    names = [e["path"].name for e in ES.plan_sidecars(tmp_path / "Ep.mkv", streams)]
+    assert names == ["Ep.eng.mks", "Ep.eng.2.mks"]
+
+
+def test_short_rule_needs_same_format_and_a_real_main_track(tmp_path):
+    streams = [
+        _counted(2, "dvd_subtitle", "eng", 700),
+        _counted(3, "subrip", "eng", 20),          # other format: not compared
+        _counted(4, "dvd_subtitle", "fre", 60),    # tiny extra: main too short
+        _counted(5, "dvd_subtitle", "fre", 5),
+        _counted(6, "dvd_subtitle", "spa", 0),     # empty track: left alone
+        _counted(7, "dvd_subtitle", "spa", 400),
+    ]
+    forced = [e["forced"] for e in ES.plan_sidecars(tmp_path / "Ep.mkv", streams)]
+    assert forced == [False, False, False, False, False, False]
+
+
+def test_no_statistics_tags_means_no_short_rule(tmp_path):
+    names = [e["path"].name for e in ES.plan_sidecars(tmp_path / "Ep.mkv", DVD_EPISODE)]
+    assert not any("forced" in n for n in names)
+
+
+def test_line_count_reads_plain_and_language_suffixed_tags():
+    assert ES.line_count({"tags": {"NUMBER_OF_FRAMES": "12"}}) == 12
+    assert ES.line_count({"tags": {"NUMBER_OF_FRAMES-eng": "34"}}) == 34
+    assert ES.line_count({"tags": {"NUMBER_OF_FRAMES-eng": "n/a"}}) is None
+    assert ES.line_count({"tags": {}}) is None
+
+
+def test_short_track_cutoff_covers_every_heated_rivalry_episode(tmp_path):
+    # (main, short) line counts per language from all six rips; E02 French
+    # (197 of 750, 26%) is the largest share seen.
+    pairs = [(784, 83), (790, 94), (587, 78), (688, 120), (750, 197), (523, 123),
+             (1004, 17), (981, 126), (1140, 182), (839, 137), (877, 4), (946, 7), (689, 5)]
+    for main, short in pairs:
+        streams = [_counted(1, "dvd_subtitle", "fre", main), _counted(2, "dvd_subtitle", "fre", short)]
+        forced = [e["forced"] for e in ES.plan_sidecars(tmp_path / "Ep.mkv", streams)]
+        assert forced == [False, True], (main, short)
