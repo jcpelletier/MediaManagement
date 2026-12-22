@@ -229,6 +229,7 @@ python Extract_Subs.py /path/to/folder [--dry-run]
 | DVD VobSub / DVB | `Name.eng.mks` (lossless subtitle-only Matroska; keeps the DVD colour palette) |
 | Track flagged forced | `.forced` added, e.g. `Name.eng.forced.sup` |
 | Forced lines inside a normal DVD track | `Name.eng.forced.mks` (only the forced lines) |
+| Short unflagged track (at most half the lines of the main track in that language and format) | `.forced` added, e.g. `Name.eng.forced.mks` |
 
 Forced subtitles are the lines shown even with subtitles off (translations of foreign
 dialogue, signs). Jellyfin turns a sidecar on automatically only when its name contains
@@ -236,6 +237,11 @@ dialogue, signs). Jellyfin turns a sidecar on automatically only when its name c
 language without a forced track of its own the DVD tracks are decoded with ffmpeg's
 `forced_subs_only` and any forced lines are written to their own file. All DVD work for one
 MKV is done in a single read of the file.
+
+Some discs mark nothing as forced and instead carry a separate short track of just the
+translated lines (Heated Rivalry: 83 English lines next to the 784-line main track). Those are
+spotted from the line counts MakeMKV stores in the rip (`NUMBER_OF_FRAMES` tags), so no extra
+read is needed; files without those tags are not checked this way.
 
 ### AudioSync_Subs.py
 
