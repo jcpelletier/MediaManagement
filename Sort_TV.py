@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional, Tuple, Dict, List, Any
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 try:
@@ -1504,6 +1504,9 @@ class EpisodeCopy:
     path: Path
     dur_m: Optional[float]
     height: Optional[int]   # video height in pixels (480 DVD, 1080 Blu-ray)
+    # Usable subtitles: embedded tracks or sidecar files. None = unknown
+    # (probe failed), which never decides anything.
+    has_subs: Optional[bool] = None
 
 
 # Resolutions closer than this are the same source class (NTSC 480 vs PAL 576).
@@ -1520,8 +1523,10 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
     gap (over 5 min or 15%) goes to the copy closer to the TMDB runtime, or the
     longer one when TMDB has no runtime; a clearly higher resolution wins
     (Blu-ray over DVD); a smaller but clear length gap (over 2 min or 5%) is
-    decided by length as above. Anything else keeps the library copy,
-    so a re-rip of an episode you already have causes no churn. File size is
+    decided by length as above; then a copy with subtitles beats one with none
+    (a re-rip of a disc whose library copy lost its subtitles, e.g. Heated
+    Rivalry before DVD subtitles were extracted). Anything else keeps the
+    library copy, so a re-rip of an episode you already have causes no churn. File size is
     deliberately not used: a raw MPEG-2 rip is always bigger than the library's
     h264 re-encode of the same disc."""
     new_fit = not _runtime_disagrees(canon_runtime, new.dur_m)
@@ -1559,6 +1564,11 @@ def pick_better_copy(new: EpisodeCopy, old: EpisodeCopy,
         if diff > max(2.0, 0.05 * max(new.dur_m, old.dur_m)):
             return _by_length(new.dur_m, old.dur_m)
 
+    # Last tie-break, so it never overrides runtime, truncation or resolution.
+    if new.has_subs is not None and old.has_subs is not None and new.has_subs != old.has_subs:
+        which = "new" if new.has_subs else "old"
+        return which, (f"only the {'new rip' if new.has_subs else 'library copy'} has subtitles")
+
     return "old", "no clear quality difference; keeping the library copy"
 
 
@@ -1573,6 +1583,50 @@ def find_library_episode_files(season_dir: Path, season: int, ep: int) -> List[P
                   if p.is_file() and p.suffix.lower() in LIBRARY_VIDEO_EXTS and pat.search(p.name))
 
 
+# A re-rip of a disc already in the library has the same length as the library
+# episode it is: Heated Rivalry's re-ripped MKVs matched the library's converted
+# MP4s to within 1 ms. Different episodes are never that close.
+LIBRARY_LENGTH_TOLERANCE_S = 0.1
+
+
+def match_library_episode_by_length(
+    season_dir: Path, season: int, dur_s: float,
+    durations: Callable[[Path], Optional[float]],
+    tolerance_s: float = LIBRARY_LENGTH_TOLERANCE_S,
+) -> Optional[Tuple[int, Path]]:
+    """(episode number, library file) when exactly one episode in the library
+    season folder has this length; None when none or several do. Multi-episode
+    files (S01E01-E02) and Extras are not considered. `durations` gives a
+    file's length in seconds (cached by the caller)."""
+    if not season_dir.is_dir():
+        return None
+    ep_re = re.compile(rf"\bS{season:02d}E(\d{{2,3}})(?!\d)", re.IGNORECASE)
+    multi_re = re.compile(rf"\bS{season:02d}E\d{{2,3}}\s*(?:-\s*E?|E)\d", re.IGNORECASE)
+    hits: Dict[int, Path] = {}
+    for f in sorted(season_dir.iterdir()):
+        if not f.is_file() or f.suffix.lower() not in LIBRARY_VIDEO_EXTS:
+            continue
+        m = ep_re.search(f.name)
+        if not m or multi_re.search(f.name):
+            continue
+        d = durations(f)
+        if d is not None and abs(d - dur_s) <= tolerance_s:
+            hits.setdefault(int(m.group(1)), f)
+    if len(hits) != 1:
+        return None
+    (ep, f), = hits.items()
+    return ep, f
+
+
+def title_from_library_name(path: Path) -> str:
+    """'Show - S01E02 - Olympians.mp4' -> 'Olympians' (fallback 'Episode N')."""
+    m = re.search(r"S\d{2}E(\d{2,3})\s*-\s*(.+)$", path.stem, re.IGNORECASE)
+    if m and m.group(2).strip():
+        return m.group(2).strip()
+    m = re.search(r"S\d{2}E(\d{2,3})", path.stem, re.IGNORECASE)
+    return f"Episode {int(m.group(1))}" if m else path.stem
+
+
 def episode_sidecars(video: Path) -> List[Path]:
     """The video plus files that belong to it by name (subtitles such as
     '<stem>.en.srt', Jellyfin '<stem>.nfo' / '<stem>-thumb.jpg')."""
@@ -1583,6 +1637,28 @@ def episode_sidecars(video: Path) -> List[Path]:
         return [video]
     return sorted(p for p in siblings if p.is_file()
                   and (p == video or p.name.startswith(stem + ".") or p.name.startswith(stem + "-")))
+
+
+SUBTITLE_SIDECAR_EXTS = {".srt", ".sup", ".mks", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi"}
+
+
+def has_subtitles(video: Path) -> Optional[bool]:
+    """True when a copy of an episode has subtitles a viewer can use: sidecar
+    files next to it (what Extract_Subs.py leaves beside library MP4s) or
+    embedded subtitle tracks (a fresh MKV rip). None when ffprobe fails and
+    there are no sidecars, so an unreadable file is never judged as having
+    none."""
+    if any(p != video and p.suffix.lower() in SUBTITLE_SIDECAR_EXTS
+           for p in episode_sidecars(video)):
+        return True
+    try:
+        rc, out, _ = run_cmd(["ffprobe", "-v", "error", "-select_streams", "s",
+                              "-show_entries", "stream=index", "-of", "csv=p=0", str(video)])
+    except OSError:  # ffprobe missing
+        return None
+    if rc != 0:
+        return None
+    return bool(out.strip())
 
 
 def move_aside(files: List[Path], target_dir: Path) -> List[Path]:
@@ -1950,6 +2026,13 @@ def main(argv=None):
     skipped_target_exists = 0
     skipped_verify_failed = 0
     renamed_opensubtitles = 0
+    renamed_library_length = 0
+    library_duration_cache: Dict[Path, Optional[float]] = {}
+
+    def _library_duration(path: Path) -> Optional[float]:
+        if path not in library_duration_cache:
+            library_duration_cache[path] = ffprobe_duration_seconds(path)
+        return library_duration_cache[path]
     skipped_conflict = 0
 
     # For summary notification
@@ -2232,14 +2315,16 @@ def main(argv=None):
             return True
 
         canon_rt = ep_obj.runtime if ep_obj else None
-        new_copy = EpisodeCopy(entry["mkv"], entry.get("dur_m"), ffprobe_video_height(entry["mkv"]))
+        new_copy = EpisodeCopy(entry["mkv"], entry.get("dur_m"), ffprobe_video_height(entry["mkv"]),
+                               has_subtitles(entry["mkv"]))
         label = f"{sanitize_filename(show)} - S{season:02d}E{ep_num:02d} - {sanitize_filename(title)}"
         aside_dir = duplicates_root / show_dir / f"Season {season:02d}"
 
         verdicts = []
         for old in existing:
             ds = ffprobe_duration_seconds(old)
-            old_copy = EpisodeCopy(old, ds / 60.0 if ds else None, ffprobe_video_height(old))
+            old_copy = EpisodeCopy(old, ds / 60.0 if ds else None, ffprobe_video_height(old),
+                                   has_subtitles(old))
             verdicts.append((old, *pick_better_copy(new_copy, old_copy, canon_rt)))
 
         losing = [(old, why) for old, which, why in verdicts if which == "old"]
@@ -2492,6 +2577,35 @@ def main(argv=None):
             if dest_root and show and season:
                 extras_queue.append((mkv, show, season))
             continue
+
+        # Re-rip of a disc already in the library: the file has exactly the
+        # length of one library episode, which identifies it more reliably than
+        # the LLM (Sort_Shows #234 misread Heated Rivalry's E02 rip as E05 and
+        # skipped E04 at 0.74 confidence; both matched their library episode
+        # to within 1 ms). Checked before the runtime band so an episode the
+        # library already holds is never routed to Extras.
+        if dest_root and show and season and not folder_parse_failed:
+            _season_dir = (dest_root / resolve_show_dir_name(dest_root, sanitize_filename(show))
+                           / f"Season {season:02d}")
+            _lib = match_library_episode_by_length(_season_dir, season, dur_s, _library_duration)
+            if _lib:
+                ep_num, lib_file = _lib
+                _lib_ep_obj = next((x for x in (_get_tmdb_eps(show, season) or [])
+                                    if x.episode_number == ep_num), None)
+                ep_title = _lib_ep_obj.name if _lib_ep_obj else title_from_library_name(lib_file)
+                print(f"[LIBLEN] same length as {lib_file.name} ({dur_s:.2f}s): "
+                      f"re-rip of S{season:02d}E{ep_num:02d}")
+                if not _resolve_library_duplicate({"mkv": mkv, "dur_m": dur_m}, show, season,
+                                                  ep_num, ep_title, _lib_ep_obj):
+                    continue
+                if rename_and_move(mkv, show, season, ep_num, ep_title, args.dry_run, dest_root):
+                    print("[DONE ] renamed (library length match)")
+                    if args.dry_run:
+                        dryrun += 1
+                    else:
+                        renamed += 1
+                    renamed_library_length += 1
+                    continue
 
         # Early season-runtime-band filter: when we know the show/season and
         # TMDB tells us the episode runtime range, route out-of-band files
@@ -3507,6 +3621,7 @@ def main(argv=None):
     print(f"Errors:             {errors}")
     print(f"Evidence used: subtitles={used_subtitles} audio_primary={used_audio_primary} audio_fallback={used_audio_fallback}")
     print(f"Renamed (OpenSubtitles exact):      {renamed_opensubtitles}")
+    print(f"Renamed (library length match):     {renamed_library_length}")
     print(f"Skipped (TMDB verify failed):       {skipped_verify_failed}")
     print("Skipped:")
     print(f"  already named (SxxEyy):           {skipped_already_named}")
