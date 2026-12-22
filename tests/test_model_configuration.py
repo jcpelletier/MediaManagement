@@ -5,12 +5,12 @@ import Sort_TV
 
 
 def test_llm_deepseek_default_model():
-    """Verify that the DEFAULT_MODEL in llm_deepseek.py is set to deepseek-v4-flash."""
-    assert llm_deepseek.DEFAULT_MODEL == "deepseek-v4-flash"
+    """Verify that the DEFAULT_MODEL in llm_deepseek.py is set to deepseek-flash."""
+    assert llm_deepseek.DEFAULT_MODEL == "deepseek-flash"
 
 
 def test_sort_tv_model_defaults(monkeypatch):
-    """Verify that Sort_TV.py's argument parser defaults to deepseek-v4-flash for both guided and blind models."""
+    """Verify that Sort_TV.py's argument parser defaults to deepseek-flash for both guided and blind models."""
     parsed_args = None
     original_parse_args = argparse.ArgumentParser.parse_args
 
@@ -29,5 +29,5 @@ def test_sort_tv_model_defaults(monkeypatch):
         Sort_TV.main(["--root", "/nonexistent/directory/for/test/defaults"])
 
     assert parsed_args is not None
-    assert parsed_args.model == "deepseek-v4-flash"
-    assert parsed_args.blind_model == "deepseek-v4-flash"
+    assert parsed_args.model == "deepseek-flash"
+    assert parsed_args.blind_model == "deepseek-flash"

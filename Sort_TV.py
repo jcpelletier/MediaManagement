@@ -1790,8 +1790,8 @@ def main(argv=None):
     ap.add_argument("--dest", default=None,
                     help="Library root to move identified episodes into (e.g. /mnt/media/Media/Shows). "
                          "Creates <Show>/Season NN/ subdirs as needed. Omit to rename files in place.")
-    ap.add_argument("--model", default="deepseek-v4-flash", help="DeepSeek model for episode identification when folder/season is known (default: deepseek-v4-flash)")
-    ap.add_argument("--blind-model", default="deepseek-v4-flash", help="DeepSeek model for blind identification (no folder hint; default: deepseek-v4-flash)")
+    ap.add_argument("--model", default="deepseek-flash", help="DeepSeek model for episode identification when folder/season is known (default: deepseek-flash)")
+    ap.add_argument("--blind-model", default="deepseek-flash", help="DeepSeek model for blind identification (no folder hint; default: deepseek-flash)")
     ap.add_argument("--duplicates-dir", default=None,
                     help="Where the losing copy goes when an identified episode is already in the "
                          "library (see pick_better_copy). Default: <dest>/../Duplicates/<dest name>, "
